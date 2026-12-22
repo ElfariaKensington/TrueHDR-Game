@@ -6,18 +6,8 @@
 extern "C" {
 #endif
 
-typedef enum TrueHDRUpscaleMode {
-    TRUEHDR_UPSCALE_SPATIAL = 0, // FSR-style 12-tap EASU + RCAS (fastest, <0.5ms)
-    TRUEHDR_UPSCALE_AI_FAST = 1, // 2x Neural SR (f12x5) + EASU/Lanczos + RCAS
-    TRUEHDR_UPSCALE_AI_QUAL = 2  // 2x Neural SR (q16x6 Crisp4K) + EASU/Lanczos + RCAS
-} TrueHDRUpscaleMode;
-
 typedef struct TrueHDRSettings {
     bool enabled;
-    bool hdrEnabled;
-    bool upscaleEnabled;    // default true (4K output + EASU/RCAS or AI SR)
-    int32_t upscaleMode;    // TrueHDRUpscaleMode (default TRUEHDR_UPSCALE_SPATIAL)
-    float upscaleSharpness; // 0.0 .. 1.0 (default 0.50)
     float peakBoost;        // 1.0 .. 12.0 (default 6.0)
     float threshold;        // 0.15 .. 0.88 (default 0.46)
     float localPunch;       // 0.0 .. 1.5 (default 0.70)
@@ -34,29 +24,9 @@ typedef struct TrueHDRSettings {
     char preset[32];        // "vivid" | "natural" | "cinema" | "comfort" | "custom"
 } TrueHDRSettings;
 
-static inline const char *TrueHDRUpscaleModeKey(int32_t mode) {
-    switch (mode) {
-        case TRUEHDR_UPSCALE_AI_FAST: return "fast";
-        case TRUEHDR_UPSCALE_AI_QUAL: return "quality";
-        default: return "spatial";
-    }
-}
-
-static inline const char *TrueHDRUpscaleModeTitle(int32_t mode) {
-    switch (mode) {
-        case TRUEHDR_UPSCALE_AI_FAST: return "AI Fast";
-        case TRUEHDR_UPSCALE_AI_QUAL: return "AI Quality";
-        default: return "Spatial 4K";
-    }
-}
-
 static inline TrueHDRSettings TrueHDRDefaultSettings(void) {
     TrueHDRSettings s = {};
     s.enabled = true;
-    s.hdrEnabled = true;
-    s.upscaleEnabled = true;
-    s.upscaleMode = TRUEHDR_UPSCALE_SPATIAL;
-    s.upscaleSharpness = 0.50f;
     s.peakBoost = 6.0f;
     s.threshold = 0.46f;
     s.localPunch = 0.70f;

@@ -13,32 +13,28 @@ typedef struct TrueHDRHUDDrawQuad {
     id<MTLTexture> __unsafe_unretained texture;
 } TrueHDRHUDDrawQuad;
 
-/// ReShade-style in-game Metal HUD + startup/hotkey banner controller.
+/// OptiScaler-style in-game Metal HUD + startup toast controller.
 @interface TrueHDRHUD : NSObject
 
 @property (nonatomic, assign, readonly) BOOL overlayOpen;
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
 
-/// Shows a short ReShade banner or hotkey toast for `duration` seconds.
+/// Shows a short banner or toast for `duration` seconds.
 - (void)showBannerText:(NSString *)text duration:(NSTimeInterval)duration;
 
-/// Toggles the interactive ReShade overlay panel open or closed.
+/// Toggles the interactive overlay panel open or closed.
 - (void)toggleOverlay;
 
-/// Updates frame telemetry (FPS, pixel format, resolution, INI path, EDR headroom, upscale info).
+/// Updates frame telemetry (FPS, pixel format, resolution, GPU ms, EDR headroom, INI path).
 - (void)updateTelemetryWithWidth:(uint32_t)w
                           height:(uint32_t)h
-                       outWidth:(uint32_t)outW
-                      outHeight:(uint32_t)outH
                      pixelFormat:(MTLPixelFormat)fmt
                              fps:(float)fps
                            gpuMs:(float)gpuMs
                              apl:(float)apl
                          effPeak:(float)effPeak
                      edrHeadroom:(float)headroom
-                   upscaleActive:(BOOL)upscaleActive
-                     upscaleMode:(int32_t)upscaleMode
                          iniPath:(NSString *)iniPath;
 
 /// Renders HUD / banner into its cached RGBA8Unorm texture if dirty and returns draw quad info.

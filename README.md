@@ -23,10 +23,5 @@ open build/TrueHDR-Game.app
 ./build/truehdr-run --preset cinema --peak 8.0 --split /path/to/game
 ```
 
-## In-Game Hotkeys
-- `⌥M`: Toggle TrueHDR master switch
-- `⌥H`: Toggle HDR tone-mapping
-- `⌥S`: Toggle Split Compare (`SDR | EDR`)
-- `⌥P`: Cycle Preset (`vivid` / `natural` / `cinema` / `comfort`)
-- `⌥↑` / `⌥↓`: Adjust Peak Boost `±0.5×`
-- `⌥←` / `⌥→` or `⌥` + Left-Drag: Move Split Wipe position
+## In-Game Overlay HUD
+- `⌥G` (`Opt+G`): Toggle the in-game OptiScaler-style TrueHDR HUD (`Esc` to close)

@@ -5,7 +5,6 @@
 #include <math.h>
 #include <algorithm>
 #include "TrueHDRMetallib.h"
-#include "TrueHDRSRWeights.h"
 
 static constexpr uint32_t kCellSize = 8;
 static constexpr size_t kStateBytes = 176;
@@ -17,21 +16,6 @@ struct FrameU {
     float info[4];
     float outp[4];
     float stat[4];
-    float upsc[4];
-};
-
-struct SRLayerU {
-    int32_t srcW;
-    int32_t srcH;
-    int32_t k;
-    int32_t cin;
-    int32_t cout;
-    int32_t hasPrelu;
-    int32_t skipFrom;
-    uint32_t wVec4Off;
-    uint32_t bVec4Off;
-    uint32_t aVec4Off;
-    uint32_t flags;
 };
 
 struct HUDUniforms {
@@ -69,13 +53,8 @@ BOOL TrueHDRPixelFormatIsSupportedSwapchain(MTLPixelFormat fmt) {
 @property (nonatomic, strong) id<MTLComputePipelineState> analyzePipe;
 @property (nonatomic, strong) id<MTLComputePipelineState> statsPipe;
 @property (nonatomic, strong) id<MTLComputePipelineState> mapPipe;
-@property (nonatomic, strong) id<MTLComputePipelineState> srInPipe;
-@property (nonatomic, strong) id<MTLComputePipelineState> srMidPipe;
-@property (nonatomic, strong) id<MTLComputePipelineState> srOutPipe;
 @property (nonatomic, strong) id<MTLRenderPipelineState> finalPipe;
 @property (nonatomic, strong) id<MTLRenderPipelineState> hudPipe;
-@property (nonatomic, strong) id<MTLBuffer> srFastWeights;
-@property (nonatomic, strong) id<MTLBuffer> srQualWeights;
 @end
 
 @implementation TrueHDRDevicePipelines
@@ -122,21 +101,6 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     created.mapPipe = [device newComputePipelineStateWithFunction:fnMap error:&err];
     if (!created.mapPipe) { NSLog(@"[TrueHDR-Game] csMap PSO error: %@", err); return nil; }
 
-    id<MTLFunction> fnSRIn = [lib newFunctionWithName:@"csSRIn"];
-    id<MTLFunction> fnSRMid = [lib newFunctionWithName:@"csSRMid"];
-    id<MTLFunction> fnSROut = [lib newFunctionWithName:@"csSROut"];
-    if (fnSRIn && fnSRMid && fnSROut) {
-        created.srInPipe = [device newComputePipelineStateWithFunction:fnSRIn error:&err];
-        created.srMidPipe = [device newComputePipelineStateWithFunction:fnSRMid error:&err];
-        created.srOutPipe = [device newComputePipelineStateWithFunction:fnSROut error:&err];
-        created.srFastWeights = [device newBufferWithBytes:kTrueHDRSRFastWeights
-                                                    length:sizeof(kTrueHDRSRFastWeights)
-                                                   options:MTLResourceStorageModeShared];
-        created.srQualWeights = [device newBufferWithBytes:kTrueHDRSRQualityWeights
-                                                    length:sizeof(kTrueHDRSRQualityWeights)
-                                                   options:MTLResourceStorageModeShared];
-    }
-
     MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
     rpd.label = @"TrueHDR-Final";
     rpd.vertexFunction = fnVS;
@@ -182,10 +146,6 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     id<MTLTexture> _lutTex;
     id<MTLTexture> _cellTex;
     id<MTLTexture> _mapTex[2];
-    id<MTLTexture> _srFeatTex[5];
-    id<MTLTexture> _srOutTex;
-    uint32_t _srW, _srH;
-    int32_t _srSlices;
     uint32_t _srcW, _srcH;
     uint32_t _cellsW, _cellsH;
     uint32_t _groupsW, _groupsH;
@@ -301,42 +261,6 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     _needReset = YES;
 }
 
-- (void)ensureSrSizedLocked:(uint32_t)w height:(uint32_t)h slices:(int32_t)slices {
-    if (_srOutTex && _srW == w && _srH == h && _srSlices == slices) return;
-    MTLTextureDescriptor *fd = [[MTLTextureDescriptor alloc] init];
-    fd.textureType = MTLTextureType2DArray;
-    fd.pixelFormat = MTLPixelFormatRGBA16Float;
-    fd.width = w;
-    fd.height = h;
-    fd.arrayLength = (NSUInteger)slices;
-    fd.mipmapLevelCount = 1;
-    fd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    fd.storageMode = MTLStorageModePrivate;
-    for (int i = 0; i < 5; i++) {
-        _srFeatTex[i] = [_device newTextureWithDescriptor:fd];
-        _srFeatTex[i].label = [NSString stringWithFormat:@"TrueHDR-SRFeat%d", i];
-    }
-    MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
-                                                                                  width:w * 2u
-                                                                                 height:h * 2u
-                                                                              mipmapped:NO];
-    od.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    od.storageMode = MTLStorageModePrivate;
-    _srOutTex = [_device newTextureWithDescriptor:od];
-    _srOutTex.label = @"TrueHDR-SROut";
-    _srW = w;
-    _srH = h;
-    _srSlices = slices;
-}
-
-- (void)releaseSrLocked {
-    for (int i = 0; i < 5; i++) _srFeatTex[i] = nil;
-    _srOutTex = nil;
-    _srW = 0;
-    _srH = 0;
-    _srSlices = 0;
-}
-
 - (id<MTLTexture>)acquireGameTextureForDrawable:(id<CAMetalDrawable>)realDrawable
                                     pixelFormat:(MTLPixelFormat)fmt
                                        gameSize:(CGSize)gameSize {
@@ -426,8 +350,8 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
         _bannerShown = YES;
         const char *fmtTag = _desiredPixelFormat == MTLPixelFormatBGR10A2Unorm ? "BGR10A2"
                            : _desiredPixelFormat == MTLPixelFormatRGBA16Float ? "RGBA16F" : "SDR8";
-        [_hud showBannerText:[NSString stringWithFormat:@"TrueHDR 1.0.0 (%s → EDR)  |  Press Home, Shift+F2, or Opt+G to open HUD", fmtTag]
-                    duration:4.5];
+        [_hud showBannerText:[NSString stringWithFormat:@"TrueHDR  |  %s → P3 EDR  |  Press Opt+G for HUD", fmtTag]
+                    duration:4.0];
         if (getenv("TRUEHDR_HUD") && atoi(getenv("TRUEHDR_HUD")) != 0 && !_hud.overlayOpen) {
             [_hud toggleOverlay];
         }
@@ -448,37 +372,11 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     _lastHeight = h;
     uint32_t outW = (uint32_t)dstTex.width;
     uint32_t outH = (uint32_t)dstTex.height;
-    _lastOutWidth = outW;
-    _lastOutHeight = outH;
 
-    BOOL hdrActive = s.enabled && s.hdrEnabled;
-    BOOL upEnabled = s.enabled && s.upscaleEnabled;
-    BOOL canAISize = (w >= 64u && h >= 64u && w <= 2048u && h <= 1280u && (outW > w || outH > h));
-    BOOL wantAI = upEnabled && canAISize
-        && (s.upscaleMode == TRUEHDR_UPSCALE_AI_FAST || s.upscaleMode == TRUEHDR_UPSCALE_AI_QUAL)
-        && pipes.srInPipe && pipes.srMidPipe && pipes.srOutPipe;
-    int32_t activeMode = wantAI ? s.upscaleMode : TRUEHDR_UPSCALE_SPATIAL;
-    BOOL useQual = (activeMode == TRUEHDR_UPSCALE_AI_QUAL);
-    id<MTLBuffer> weightBuf = useQual ? pipes.srQualWeights : pipes.srFastWeights;
-    if (!weightBuf) wantAI = NO;
-
-    id<MTLTexture> srFeat[5] = {};
-    id<MTLTexture> srOut = nil;
-    if (wantAI) {
-        [self ensureSrSizedLocked:w height:h slices:(useQual ? 4 : 3)];
-        for (int i = 0; i < 5; i++) srFeat[i] = _srFeatTex[i];
-        srOut = _srOutTex;
-    } else if (_srOutTex) {
-        [self releaseSrLocked];
-    }
-
-    _lastUpscaleActive = upEnabled;
-    _lastUpscaleMode = activeMode;
+    BOOL hdrActive = s.enabled;
     uint32_t flags = (hdrActive ? 1u : 0u)
                    | (s.bypassNativeHdr ? 2u : 0u)
-                   | (isLinearInput ? 4u : 0u)
-                   | (upEnabled ? 8u : 0u)
-                   | (wantAI && srOut ? 16u : 0u);
+                   | (isLinearInput ? 4u : 0u);
 
     FrameU u = {};
     u.tone[0] = s.peakBoost;
@@ -501,10 +399,6 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     u.stat[1] = 1.0f - expf(-dt / 0.60f);
     u.stat[2] = 1.0f - expf(-dt / 0.06f);
     u.stat[3] = 1.0f - expf(-dt / 0.12f);
-    u.upsc[0] = wantAI ? (float)(w * 2u) : (float)w;
-    u.upsc[1] = wantAI ? (float)(h * 2u) : (float)h;
-    u.upsc[2] = fminf(1.0f, fmaxf(0.0f, s.upscaleSharpness));
-    u.upsc[3] = (float)activeMode;
 
     uint32_t numPartials = _groupsW * _groupsH;
     id<MTLTexture> cellTex = _cellTex;
@@ -517,49 +411,6 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     uint32_t gw = _groupsW, gh = _groupsH;
     float gpuMsCur = _gpuMsEma;
     os_unfair_lock_unlock(&_lock);
-
-    if (wantAI && srOut) {
-        const TrueHDRSRLayerMeta *meta = useQual ? kTrueHDRSRQualityMeta : kTrueHDRSRFastMeta;
-        int numLayers = useQual ? 6 : 5;
-        MTLSize srGrid = MTLSizeMake((w + 15u) / 16u, (h + 7u) / 8u, 1);
-        MTLSize srTg = MTLSizeMake(16, 8, 1);
-
-        id<MTLComputeCommandEncoder> srp = [cmdBuf computeCommandEncoder];
-        srp.label = useQual ? @"TrueHDR-SR-Quality" : @"TrueHDR-SR-Fast";
-        for (int li = 0; li < numLayers; li++) {
-            const TrueHDRSRLayerMeta &m = meta[li];
-            SRLayerU lu = {
-                (int32_t)w, (int32_t)h,
-                m.k, m.cin, m.cout, m.hasPrelu, m.skipFrom,
-                m.wVec4Off, m.bVec4Off, m.aVec4Off,
-                isLinearInput ? 4u : 0u
-            };
-            if (li == 0) {
-                [srp setComputePipelineState:pipes.srInPipe];
-                [srp setTexture:srcTex atIndex:0];
-                [srp setTexture:srFeat[0] atIndex:1];
-                [srp setBuffer:weightBuf offset:0 atIndex:0];
-                [srp setBytes:&lu length:sizeof(SRLayerU) atIndex:1];
-            } else if (li == numLayers - 1) {
-                [srp setComputePipelineState:pipes.srOutPipe];
-                [srp setTexture:srFeat[li - 1] atIndex:0];
-                [srp setTexture:srcTex atIndex:1];
-                [srp setTexture:srOut atIndex:2];
-                [srp setBuffer:weightBuf offset:0 atIndex:0];
-                [srp setBytes:&lu length:sizeof(SRLayerU) atIndex:1];
-            } else {
-                id<MTLTexture> skipT = (m.skipFrom >= 0 && m.skipFrom < 5) ? srFeat[m.skipFrom] : srFeat[li - 1];
-                [srp setComputePipelineState:pipes.srMidPipe];
-                [srp setTexture:srFeat[li - 1] atIndex:0];
-                [srp setTexture:skipT atIndex:1];
-                [srp setTexture:srFeat[li] atIndex:2];
-                [srp setBuffer:weightBuf offset:0 atIndex:0];
-                [srp setBytes:&lu length:sizeof(SRLayerU) atIndex:1];
-            }
-            [srp dispatchThreadgroups:srGrid threadsPerThreadgroup:srTg];
-        }
-        [srp endEncoding];
-    }
 
     if (hdrActive) {
         id<MTLComputeCommandEncoder> cp = [cmdBuf computeCommandEncoder];
@@ -601,16 +452,12 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     if (_hud) {
         [_hud updateTelemetryWithWidth:w
                                 height:h
-                              outWidth:outW
-                             outHeight:outH
                            pixelFormat:_desiredPixelFormat
                                    fps:_fpsEma
                                  gpuMs:gpuMsCur
                                    apl:_lastApl
                                effPeak:_lastEffPeak > 0.1f ? _lastEffPeak : s.peakBoost
                            edrHeadroom:_edrHeadroom
-                         upscaleActive:upEnabled
-                           upscaleMode:activeMode
                                iniPath:_iniPath ?: @"TrueHDR.ini"];
     }
 
@@ -631,7 +478,6 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     [rp setFragmentTexture:srcTex atIndex:0];
     [rp setFragmentTexture:curMap atIndex:1];
     [rp setFragmentTexture:lutTex atIndex:2];
-    [rp setFragmentTexture:(srOut ?: srcTex) atIndex:3];
     [rp setFragmentBytes:&u length:sizeof(FrameU) atIndex:0];
     [rp setFragmentBuffer:sceneBuf offset:0 atIndex:1];
     [rp drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -688,13 +534,18 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
         [dp endEncoding];
         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer>) {
             const float *f = (const float *)dbg.contents;
-            const __fp16 *h = (const __fp16 *)dbgPix.contents;
-            NSLog(@"[TrueHDR-Game] DBG state: apl=%.4f hdrFrac=%.4f effPeak=%.4f textCap=%.4f cut=%.1f frames=%.1f | lut240=(%.2f,%.2f,%.2f) leftTxt=(%.2f,%.2f,%.2f) rightTxt=(%.2f,%.2f,%.2f) shoulder=(%.2f,%.2f,%.2f)",
+            const __fp16 *hp = (const __fp16 *)dbgPix.contents;
+            NSString *line = [NSString stringWithFormat:@"DBG state: fmt=%lu lin=%d src=%ux%u dst=%ux%u apl=%.4f hdrFrac=%.4f effPeak=%.4f textCap=%.4f cut=%.1f frames=%.1f | lut240=(%.2f,%.2f,%.2f) px1=(%.2f,%.2f,%.2f) px2=(%.2f,%.2f,%.2f) px3=(%.2f,%.2f,%.2f)",
+                  (unsigned long)srcTex.pixelFormat, (int)isLinearInput, w, h, dw, dh,
                   f[0], f[1], f[2], f[3], f[5], f[7],
-                  (float)h[0], (float)h[1], (float)h[2],
-                  (float)h[8], (float)h[9], (float)h[10],
-                  (float)h[16], (float)h[17], (float)h[18],
-                  (float)h[24], (float)h[25], (float)h[26]);
+                  (float)hp[0], (float)hp[1], (float)hp[2],
+                  (float)hp[8], (float)hp[9], (float)hp[10],
+                  (float)hp[16], (float)hp[17], (float)hp[18],
+                  (float)hp[24], (float)hp[25], (float)hp[26]];
+            NSLog(@"[TrueHDR-Game] %@", line);
+            NSString *path = [@"~/Library/Application Support/TrueHDR-Game/debug.log" stringByExpandingTildeInPath];
+            FILE *fp = fopen(path.fileSystemRepresentation, "a");
+            if (fp) { fprintf(fp, "[pid=%d] %s\n", getpid(), line.UTF8String); fclose(fp); }
         }];
     }
 }
@@ -717,7 +568,6 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     _stateBuf = nil;
     _sceneBuf = nil;
     _lutTex = nil;
-    [self releaseSrLocked];
     os_unfair_lock_unlock(&_lock);
 }
 

@@ -24,10 +24,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, assign) NSUInteger lastWidth;
 @property (nonatomic, assign) NSUInteger lastHeight;
-@property (nonatomic, assign) NSUInteger lastOutWidth;
-@property (nonatomic, assign) NSUInteger lastOutHeight;
-@property (nonatomic, assign) BOOL lastUpscaleActive;
-@property (nonatomic, assign) int32_t lastUpscaleMode;
 @property (nonatomic, assign) float lastGpuMs;
 @property (nonatomic, assign) BOOL lastNativeHDR;
 

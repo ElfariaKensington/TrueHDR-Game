@@ -24,7 +24,7 @@ $(METALLIB): shaders/TrueHDR.metal | $(BUILD)
 $(METALLIB_H): $(METALLIB)
 	python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); open(sys.argv[2],"w").write("#pragma once\n#include <stddef.h>\nstatic const unsigned char kTrueHDRMetallibBytes[] = {" + ",".join(str(b) for b in d) + "};\nstatic const size_t kTrueHDRMetallibLength = " + str(len(d)) + ";\n")' $(METALLIB) $(METALLIB_H)
 
-$(DYLIB): dylib/TrueHDRHook.mm dylib/TrueHDRRenderer.mm dylib/TrueHDRIni.mm dylib/TrueHDRHUD.mm dylib/TrueHDRRenderer.h dylib/TrueHDRIni.h dylib/TrueHDRHUD.h dylib/TrueHDRConfig.h dylib/TrueHDRSRWeights.h $(METALLIB_H) | $(BUILD)
+$(DYLIB): dylib/TrueHDRHook.mm dylib/TrueHDRRenderer.mm dylib/TrueHDRIni.mm dylib/TrueHDRHUD.mm dylib/TrueHDRRenderer.h dylib/TrueHDRIni.h dylib/TrueHDRHUD.h dylib/TrueHDRConfig.h $(METALLIB_H) | $(BUILD)
 	clang++ -arch arm64 -arch x86_64 -shared $(OBJCFLAGS) $(FRAMEWORKS) dylib/TrueHDRHook.mm dylib/TrueHDRRenderer.mm dylib/TrueHDRIni.mm dylib/TrueHDRHUD.mm -o $(DYLIB)
 	codesign --force --sign - $(DYLIB)
 

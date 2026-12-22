@@ -100,11 +100,7 @@ static void ConfigNotificationCallback(CFNotificationCenterRef, void *, CFNotifi
 
 static void MaybeWriteStatus(uint32_t width,
                               uint32_t height,
-                              uint32_t outWidth,
-                              uint32_t outHeight,
                               MTLPixelFormat fmt,
-                              BOOL upscaleActive,
-                              int32_t upscaleMode,
                               float gpuMs,
                               const TrueHDRSettings &s) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -118,7 +114,7 @@ static void MaybeWriteStatus(uint32_t width,
 
     // Disk I/O off the render thread (it previously stalled a frame every second).
     static dispatch_queue_t statusQ = dispatch_queue_create("truehdr.status", DISPATCH_QUEUE_SERIAL);
-    BOOL active = s.enabled && s.hdrEnabled;
+    BOOL active = s.enabled;
     dispatch_async(statusQ, ^{ @autoreleasepool {
     NSString *appName = [[NSProcessInfo processInfo] processName] ?: @"Game";
     NSString *dir = ExpandPath(TRUEHDR_CONFIG_DIR);
@@ -128,12 +124,8 @@ static void MaybeWriteStatus(uint32_t width,
         @"app": appName,
         @"width": @(width),
         @"height": @(height),
-        @"outputWidth": @(outWidth),
-        @"outputHeight": @(outHeight),
         @"pixelFormat": @(fmt),
         @"active": @(active),
-        @"upscaleActive": @(upscaleActive),
-        @"upscaleMode": @(TrueHDRUpscaleModeKey(upscaleMode)),
         @"gpuMs": @(gpuMs),
         @"updatedAt": @((double)[[NSDate date] timeIntervalSince1970])
     };
@@ -155,8 +147,6 @@ static void RegisterLayer(CAMetalLayer *layer) {
     os_unfair_lock_unlock(&gHookLock);
 }
 
-static void ShowToastOnAllLayers(NSString *msg);
-
 // ---------------------------------------------------------------------------
 // Associated context & Proxy CAMetalDrawable
 // ---------------------------------------------------------------------------
@@ -174,16 +164,6 @@ static TrueHDRLayerContext *GetOrCreateLayerContext(CAMetalLayer *layer) {
     return ctx;
 }
 
-static void ShowToastOnAllLayers(NSString *msg) {
-    os_unfair_lock_lock(&gHookLock);
-    NSArray<CAMetalLayer *> *layers = gActiveLayers ? [gActiveLayers allObjects] : @[];
-    os_unfair_lock_unlock(&gHookLock);
-    for (CAMetalLayer *l in layers) {
-        TrueHDRLayerContext *ctx = objc_getAssociatedObject(l, kLayerCtxKey);
-        if (ctx) [ctx showToast:msg onLayer:l];
-    }
-}
-
 static void (*orig_presentDrawable)(id, SEL, id<MTLDrawable>) = nullptr;
 static void (*orig_presentDrawableAtTime)(id, SEL, id<MTLDrawable>, CFTimeInterval) = nullptr;
 static void (*orig_presentDrawableAfterMinDur)(id, SEL, id<MTLDrawable>, CFTimeInterval) = nullptr;
@@ -196,7 +176,25 @@ static NSMapTable<id<MTLDevice>, id<MTLEvent>> *gDeviceEvents = nil;
 static NSMutableSet<Class> *gHookedMTL4QueueClasses = nil;
 static atomic_uint_fast64_t gEventSeq = 0;
 static BOOL gDebug = NO;
-#define THLog(fmt, ...) do { if (gDebug) NSLog(@"[TrueHDR-Game] " fmt, ##__VA_ARGS__); } while(0)
+static void TrueHDRDebugLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+static void TrueHDRDebugLog(NSString *fmt, ...) {
+    if (!gDebug) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSLog(@"[TrueHDR-Game] %@", msg);
+    static os_unfair_lock logLock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&logLock);
+    NSString *path = [@"~/Library/Application Support/TrueHDR-Game/debug.log" stringByExpandingTildeInPath];
+    FILE *f = fopen(path.fileSystemRepresentation, "a");
+    if (f) {
+        fprintf(f, "[pid=%d] %s\n", getpid(), msg.UTF8String);
+        fclose(f);
+    }
+    os_unfair_lock_unlock(&logLock);
+}
+#define THLog(fmt, ...) TrueHDRDebugLog(fmt, ##__VA_ARGS__)
 
 @interface TrueHDRDrawable : NSObject <CAMetalDrawable>
 @property (nonatomic, strong) id<CAMetalDrawable> realDrawable;
@@ -246,11 +244,7 @@ static void EncodeProxyIntoCommandBuffer(id<MTLCommandBuffer> cb, TrueHDRDrawabl
                isLinearInput:TrueHDRPixelFormatIsLinear(proxy.ctx.desiredPixelFormat)];
     MaybeWriteStatus((uint32_t)proxy.gameTexture.width,
                      (uint32_t)proxy.gameTexture.height,
-                     (uint32_t)dstTex.width,
-                     (uint32_t)dstTex.height,
                      proxy.ctx.desiredPixelFormat,
-                     proxy.ctx.lastUpscaleActive,
-                     proxy.ctx.lastUpscaleMode,
                      proxy.ctx.lastGpuMs,
                      s);
     }
@@ -549,33 +543,8 @@ static BOOL (*orig_framebufferOnly)(id, SEL) = nullptr;
 static void (*orig_setColorspace)(id, SEL, CGColorSpaceRef) = nullptr;
 static void (*orig_setWantsEDR)(id, SEL, BOOL) = nullptr;
 static void (*orig_setEDRMetadata)(id, SEL, id) = nullptr;
-static void (*orig_setDrawableSize)(id, SEL, CGSize) = nullptr;
-static CGSize (*orig_drawableSize)(id, SEL) = nullptr;
 static id<CAMetalDrawable> (*orig_nextDrawable)(id, SEL) = nullptr;
 static void HookWineApplicationIfNeeded(void);
-
-static CGSize ComputeGameSizeForLayer(CAMetalLayer *layer, TrueHDRLayerContext *ctx) {
-    if (ctx && ctx.hasDesiredDrawableSize && ctx.desiredDrawableSize.width >= 64.0 && ctx.desiredDrawableSize.height >= 64.0) {
-        return ctx.desiredDrawableSize;
-    }
-    CGFloat sc = fmax(1.0, layer.contentsScale);
-    CGSize bsz = layer.bounds.size;
-    if (bsz.width >= 32.0 && bsz.height >= 32.0) {
-        return CGSizeMake(round(bsz.width * sc), round(bsz.height * sc));
-    }
-    return orig_drawableSize ? orig_drawableSize(layer, @selector(drawableSize)) : CGSizeZero;
-}
-
-static CGSize ComputeUpscaledDrawableSize(CGSize gameSz, const TrueHDRSettings &s) {
-    if (!(s.enabled && s.upscaleEnabled) || gameSz.width < 64.0 || gameSz.height < 64.0) {
-        return gameSz;
-    }
-    double scale = fmin(3840.0 / gameSz.width, 2400.0 / gameSz.height);
-    if (scale <= 1.02) return gameSz;
-    CGFloat w = (CGFloat)fmin(4096.0, fmax(64.0, round(gameSz.width * scale)));
-    CGFloat h = (CGFloat)fmin(2400.0, fmax(64.0, round(gameSz.height * scale)));
-    return CGSizeMake(w, h);
-}
 
 static CGColorSpaceRef ExtendedLinearDisplayP3(void) {
     static CGColorSpaceRef cs = NULL;
@@ -679,40 +648,6 @@ static void th_setEDRMetadata(id self, SEL _cmd, id meta) {
     orig_setEDRMetadata(self, _cmd, nil);
 }
 
-static void th_setDrawableSize(id self, SEL _cmd, CGSize size) {
-    if (tInLayerConfig || ![self isKindOfClass:[CAMetalLayer class]]) {
-        orig_setDrawableSize(self, _cmd, size);
-        return;
-    }
-    CAMetalLayer *layer = (CAMetalLayer *)self;
-    TrueHDRLayerContext *ctx = GetOrCreateLayerContext(layer);
-    if (!ctx) {
-        orig_setDrawableSize(self, _cmd, size);
-        return;
-    }
-    ctx.desiredDrawableSize = size;
-    ctx.hasDesiredDrawableSize = (size.width >= 64.0 && size.height >= 64.0);
-    TrueHDRSettings s = SnapshotSettings();
-    CGSize target = ctx.hasDesiredDrawableSize ? ComputeUpscaledDrawableSize(size, s) : size;
-    tInLayerConfig = YES;
-    orig_setDrawableSize(self, _cmd, target);
-    tInLayerConfig = NO;
-}
-
-static CGSize th_drawableSize(id self, SEL _cmd) {
-    if (![self isKindOfClass:[CAMetalLayer class]]) return orig_drawableSize(self, _cmd);
-    CAMetalLayer *layer = (CAMetalLayer *)self;
-    TrueHDRLayerContext *ctx = objc_getAssociatedObject(layer, kLayerCtxKey);
-    if (ctx) {
-        if (ctx.hasDesiredDrawableSize) return ctx.desiredDrawableSize;
-        if (ctx.lastUpscaleActive) {
-            CGSize g = ComputeGameSizeForLayer(layer, ctx);
-            if (g.width >= 64.0 && g.height >= 64.0) return g;
-        }
-    }
-    return orig_drawableSize(self, _cmd);
-}
-
 static id<CAMetalDrawable> th_nextDrawable(id self, SEL _cmd) {
     if (![self isKindOfClass:[CAMetalLayer class]]) return orig_nextDrawable(self, _cmd);
     CAMetalLayer *layer = (CAMetalLayer *)self;
@@ -724,17 +659,6 @@ static id<CAMetalDrawable> th_nextDrawable(id self, SEL _cmd) {
     if (TrueHDRPixelFormatIsSupportedSwapchain(ctx.desiredPixelFormat)) {
         EnforceEDROnLayer(layer);
     }
-    TrueHDRSettings s = SnapshotSettings();
-    CGSize gameSz = ComputeGameSizeForLayer(layer, ctx);
-    if (orig_setDrawableSize && orig_drawableSize && gameSz.width >= 64.0 && gameSz.height >= 64.0) {
-        CGSize targetSz = ComputeUpscaledDrawableSize(gameSz, s);
-        CGSize curSz = orig_drawableSize(layer, @selector(drawableSize));
-        if (fabs(curSz.width - targetSz.width) > 0.5 || fabs(curSz.height - targetSz.height) > 0.5) {
-            tInLayerConfig = YES;
-            orig_setDrawableSize(layer, @selector(setDrawableSize:), targetSz);
-            tInLayerConfig = NO;
-        }
-    }
     id<CAMetalDrawable> real = orig_nextDrawable(self, _cmd);
     THLog(@"nextDrawable -> real=%@ fmt=%lu", real, (unsigned long)ctx.desiredPixelFormat);
     if (!real) return nil;
@@ -745,6 +669,7 @@ static id<CAMetalDrawable> th_nextDrawable(id self, SEL _cmd) {
     if (!TrueHDRPixelFormatIsSupportedSwapchain(ctx.desiredPixelFormat)) {
         return real;
     }
+    CGSize gameSz = CGSizeMake((CGFloat)real.texture.width, (CGFloat)real.texture.height);
     id<MTLTexture> gameTex = [ctx acquireGameTextureForDrawable:real pixelFormat:ctx.desiredPixelFormat gameSize:gameSz];
     if (!gameTex) return real;
 
@@ -757,7 +682,7 @@ static id<CAMetalDrawable> th_nextDrawable(id self, SEL _cmd) {
 }
 
 // ---------------------------------------------------------------------------
-// OpenGL (NSOpenGLContext / WineOpenGLContext) -> Metal EDR + 4K Bridge
+// OpenGL (NSOpenGLContext / WineOpenGLContext) -> Metal EDR Bridge
 // ---------------------------------------------------------------------------
 
 struct GLFns {
@@ -776,6 +701,7 @@ struct GLFns {
     void (*disable)(uint32_t);
     void (*readBuffer)(uint32_t);
     void (*flush)(void);
+    void (*finish)(void);
     uint32_t (*getError)(void);
 };
 
@@ -802,6 +728,7 @@ static const GLFns *GetGLFns(void) {
         fn.disable = (decltype(fn.disable))sym("glDisable");
         fn.readBuffer = (decltype(fn.readBuffer))sym("glReadBuffer");
         fn.flush = (decltype(fn.flush))sym("glFlush");
+        fn.finish = (decltype(fn.finish))sym("glFinish");
         fn.getError = (decltype(fn.getError))sym("glGetError");
         fn.ready = fn.genFramebuffers && fn.bindFramebuffer && fn.framebufferTexture2D &&
                    fn.blitFramebuffer && fn.genTextures && fn.bindTexture &&
@@ -985,12 +912,12 @@ static void AttachMetalOverlayOnMain(TrueHDRGLBridge *b, NSView *view) {
                                             styleMask:NSWindowStyleMaskBorderless
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
-        ovWin.opaque = NO;
-        ovWin.backgroundColor = [NSColor clearColor];
+        ovWin.opaque = YES;
+        ovWin.backgroundColor = [NSColor blackColor];
         ovWin.ignoresMouseEvents = YES;
         ovWin.hasShadow = NO;
         ovWin.releasedWhenClosed = NO;
-        ovWin.colorSpace = [NSColorSpace extendedSRGBColorSpace];
+        ovWin.level = parentWin.level;
         ovWin.collectionBehavior = NSWindowCollectionBehaviorTransient
                                  | NSWindowCollectionBehaviorFullScreenAuxiliary
                                  | NSWindowCollectionBehaviorIgnoresCycle;
@@ -1033,10 +960,12 @@ static void AttachMetalOverlayOnMain(TrueHDRGLBridge *b, NSView *view) {
         [ovWin orderOut:nil];
     } else if (ovWin.parentWindow != parentWin) {
         if (ovWin.parentWindow) [ovWin.parentWindow removeChildWindow:ovWin];
+        ovWin.level = parentWin.level;
         [ovWin setFrame:scrRect display:NO];
         [parentWin addChildWindow:ovWin ordered:NSWindowAbove];
-    } else if (!NSEqualRects(ovWin.frame, scrRect)) {
-        [ovWin setFrame:scrRect display:NO];
+    } else {
+        if (ovWin.level != parentWin.level) ovWin.level = parentWin.level;
+        if (!NSEqualRects(ovWin.frame, scrRect)) [ovWin setFrame:scrRect display:NO];
     }
     if (ml && fabs(ml.contentsScale - scale) > 0.01) {
         ml.contentsScale = scale;
@@ -1208,7 +1137,8 @@ static void HandleGLFlush(id self, SEL _cmd, void (*origFn)(id, SEL)) {
         gl->blitFramebuffer(0, 0, (int)srcW, (int)srcH,
                             0, (int)srcH, (int)srcW, 0,
                             GL_COLOR_BUFFER_BIT_VAL, GL_NEAREST_VAL);
-        gl->flush();
+        if (gl->finish) gl->finish();
+        else gl->flush();
 
         if (srgbOn && gl->enable) gl->enable(GL_FRAMEBUFFER_SRGB_VAL);
         if (scissorOn && gl->enable) gl->enable(GL_SCISSOR_TEST_VAL);
@@ -1226,15 +1156,12 @@ static void HandleGLFlush(id self, SEL _cmd, void (*origFn)(id, SEL)) {
     if (!captured) return;
 
     TrueHDRSettings s = SnapshotSettings();
-    CGSize gameSz = CGSizeMake(srcW, srcH);
-    CGSize targetSz = ComputeUpscaledDrawableSize(gameSz, s);
-    if (orig_setDrawableSize && orig_drawableSize) {
-        CGSize curSz = orig_drawableSize(ml, @selector(drawableSize));
-        if (fabs(curSz.width - targetSz.width) > 0.5 || fabs(curSz.height - targetSz.height) > 0.5) {
-            tInLayerConfig = YES;
-            orig_setDrawableSize(ml, @selector(setDrawableSize:), targetSz);
-            tInLayerConfig = NO;
-        }
+    CGSize targetSz = CGSizeMake(srcW, srcH);
+    CGSize curSz = ml.drawableSize;
+    if (fabs(curSz.width - targetSz.width) > 0.5 || fabs(curSz.height - targetSz.height) > 0.5) {
+        tInLayerConfig = YES;
+        ml.drawableSize = targetSz;
+        tInLayerConfig = NO;
     }
 
     id<CAMetalDrawable> real = orig_nextDrawable ? orig_nextDrawable(ml, @selector(nextDrawable)) : nil;
@@ -1255,8 +1182,7 @@ static void HandleGLFlush(id self, SEL _cmd, void (*origFn)(id, SEL)) {
     [cb presentDrawable:real];
     [cb commit];
 
-    MaybeWriteStatus(srcW, srcH, (uint32_t)real.texture.width, (uint32_t)real.texture.height,
-                     MTLPixelFormatBGRA8Unorm, ctx.lastUpscaleActive, ctx.lastUpscaleMode, ctx.lastGpuMs, s);
+    MaybeWriteStatus(srcW, srcH, MTLPixelFormatBGRA8Unorm, ctx.lastGpuMs, s);
 }
 
 static void th_glFlushBuffer(id self, SEL _cmd) {
@@ -1372,66 +1298,7 @@ static BOOL DispatchTrueHDREvent(NSEvent *event) {
         }
     }
 
-    if (event.type == NSEventTypeKeyDown) {
-        NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
-        NSEventModifierFlags pureOpt = mods & (NSEventModifierFlagOption | NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagShift);
-        if (pureOpt == NSEventModifierFlagOption && !event.isARepeat) {
-            unsigned short kc = event.keyCode;
-            BOOL handled = YES;
-            NSString *toast = nil;
-
-            os_unfair_lock_lock(&gCfgLock);
-            if (kc == kVK_ANSI_M) {
-                gSettings.enabled = !gSettings.enabled;
-                toast = gSettings.enabled ? @"TrueHDR: ON" : @"TrueHDR: OFF";
-            } else if (kc == kVK_ANSI_H) {
-                gSettings.hdrEnabled = !gSettings.hdrEnabled;
-                toast = gSettings.hdrEnabled
-                    ? [NSString stringWithFormat:@"HDR: ON (%.1fx EDR)", gSettings.peakBoost]
-                    : @"HDR: OFF";
-            } else if (kc == kVK_ANSI_U) {
-                gSettings.upscaleEnabled = !gSettings.upscaleEnabled;
-                toast = gSettings.upscaleEnabled
-                    ? [NSString stringWithFormat:@"4K Upscale: ON (%s)", TrueHDRUpscaleModeTitle(gSettings.upscaleMode)]
-                    : @"4K Upscale: OFF";
-            } else if (kc == kVK_ANSI_S) {
-                gSettings.splitEnabled = !gSettings.splitEnabled;
-                toast = gSettings.splitEnabled ? @"Split View: SDR | EDR" : @"Split View: OFF";
-            } else if (kc == kVK_ANSI_P) {
-                const char *order[] = {"vivid", "natural", "cinema", "comfort"};
-                int idx = 0;
-                for (int i = 0; i < 4; i++) {
-                    if (strcmp(gSettings.preset, order[i]) == 0) { idx = (i + 1) % 4; break; }
-                }
-                TrueHDRApplyPreset(&gSettings, order[idx]);
-                toast = [NSString stringWithFormat:@"Preset: %s (%.1fx)", gSettings.preset, gSettings.peakBoost];
-            } else if (kc == kVK_LeftArrow && gSettings.splitEnabled) {
-                gSettings.splitPos = fmaxf(0.05f, gSettings.splitPos - 0.05f);
-                toast = [NSString stringWithFormat:@"Split: %d%%", (int)roundf(gSettings.splitPos * 100.0f)];
-            } else if (kc == kVK_RightArrow && gSettings.splitEnabled) {
-                gSettings.splitPos = fminf(0.95f, gSettings.splitPos + 0.05f);
-                toast = [NSString stringWithFormat:@"Split: %d%%", (int)roundf(gSettings.splitPos * 100.0f)];
-            } else if (kc == kVK_UpArrow) {
-                gSettings.peakBoost = fminf(12.0f, gSettings.peakBoost + 0.5f);
-                strlcpy(gSettings.preset, "custom", sizeof(gSettings.preset));
-                toast = [NSString stringWithFormat:@"Peak Boost: %.1fx", gSettings.peakBoost];
-            } else if (kc == kVK_DownArrow) {
-                gSettings.peakBoost = fmaxf(1.0f, gSettings.peakBoost - 0.5f);
-                strlcpy(gSettings.preset, "custom", sizeof(gSettings.preset));
-                toast = [NSString stringWithFormat:@"Peak Boost: %.1fx", gSettings.peakBoost];
-            } else {
-                handled = NO;
-            }
-            TrueHDRSettings snap = gSettings;
-            os_unfair_lock_unlock(&gCfgLock);
-
-            if (handled) {
-                SaveConfigFromSettings(snap);
-                if (toast) ShowToastOnAllLayers(toast);
-                return YES;
-            }
-        }
-    } else if (event.type == NSEventTypeLeftMouseDown) {
+    if (event.type == NSEventTypeLeftMouseDown) {
         NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
         if ((mods & NSEventModifierFlagOption) && SnapshotSettings().splitEnabled) {
             gDraggingSplit = YES;
@@ -1542,8 +1409,6 @@ static void TrueHDRInit(void) {
         Swizzle(layerCls, @selector(setColorspace:), (IMP)th_setColorspace, (IMP *)&orig_setColorspace);
         Swizzle(layerCls, @selector(setWantsExtendedDynamicRangeContent:), (IMP)th_setWantsEDR, (IMP *)&orig_setWantsEDR);
         Swizzle(layerCls, @selector(setEDRMetadata:), (IMP)th_setEDRMetadata, (IMP *)&orig_setEDRMetadata);
-        Swizzle(layerCls, @selector(setDrawableSize:), (IMP)th_setDrawableSize, (IMP *)&orig_setDrawableSize);
-        Swizzle(layerCls, @selector(drawableSize), (IMP)th_drawableSize, (IMP *)&orig_drawableSize);
         Swizzle(layerCls, @selector(nextDrawable), (IMP)th_nextDrawable, (IMP *)&orig_nextDrawable);
     }
 
@@ -1567,11 +1432,21 @@ static void TrueHDRInit(void) {
         if (scr) {
             atomic_store(&gCachedHeadroom, (float)fmax(1.0, scr.maximumExtendedDynamicRangeColorComponentValue));
         }
-        [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp)
+        [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp)
                                               handler:^NSEvent * _Nullable(NSEvent *ev) {
+            if (tInTrueHDREvent) return ev;
+            if (ev.type == NSEventTypeKeyDown) {
+                tInTrueHDREvent = YES;
+                BOOL consumed = DispatchTrueHDREvent(ev);
+                tInTrueHDREvent = NO;
+                return consumed ? nil : ev;
+            }
             TrueHDRLayerContext *ctx = ActiveHUDContext();
-            if (ctx && ctx.hud && ctx.hud.overlayOpen && DispatchTrueHDREvent(ev)) {
-                return nil;
+            if (ctx && ctx.hud && ctx.hud.overlayOpen) {
+                tInTrueHDREvent = YES;
+                BOOL consumed = DispatchTrueHDREvent(ev);
+                tInTrueHDREvent = NO;
+                if (consumed) return nil;
             }
             return ev;
         }];

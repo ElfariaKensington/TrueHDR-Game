@@ -49,22 +49,11 @@ NSString *TrueHDRResolveIniPath(void) {
     return [TRUEHDR_INI_FILE stringByExpandingTildeInPath];
 }
 
-static int32_t ParseUpscaleMode(NSString *val) {
-    NSString *low = [[val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
-    if ([low isEqualToString:@"quality"] || [low isEqualToString:@"ai_quality"] || [low isEqualToString:@"2"]) {
-        return TRUEHDR_UPSCALE_AI_QUAL;
-    }
-    if ([low isEqualToString:@"fast"] || [low isEqualToString:@"ai_fast"] || [low isEqualToString:@"1"]) {
-        return TRUEHDR_UPSCALE_AI_FAST;
-    }
-    return TRUEHDR_UPSCALE_SPATIAL;
-}
-
 static void ApplyIniKeyValue(TrueHDRSettings *s, NSString *section, NSString *key, NSString *val) {
     NSString *sk = [NSString stringWithFormat:@"%@.%@", section.lowercaseString, key.lowercaseString];
     float fv = val.floatValue;
 
-    if ([sk isEqualToString:@"general.enabled"]) {
+    if ([sk isEqualToString:@"general.enabled"] || [sk isEqualToString:@"hdr.enabled"]) {
         s->enabled = ParseBoolValue(val);
     } else if ([sk isEqualToString:@"general.preset"]) {
         NSString *p = [[val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
@@ -73,14 +62,6 @@ static void ApplyIniKeyValue(TrueHDRSettings *s, NSString *section, NSString *ke
         } else {
             strlcpy(s->preset, p.UTF8String, sizeof(s->preset));
         }
-    } else if ([sk isEqualToString:@"upscale.enabled"]) {
-        s->upscaleEnabled = ParseBoolValue(val);
-    } else if ([sk isEqualToString:@"upscale.mode"]) {
-        s->upscaleMode = ParseUpscaleMode(val);
-    } else if ([sk isEqualToString:@"upscale.sharpness"]) {
-        s->upscaleSharpness = ClampF(fv, 0.0f, 1.0f);
-    } else if ([sk isEqualToString:@"hdr.enabled"]) {
-        s->hdrEnabled = ParseBoolValue(val);
     } else if ([sk isEqualToString:@"hdr.peakboost"]) {
         s->peakBoost = ClampF(fv, 1.0f, 12.0f);
     } else if ([sk isEqualToString:@"hdr.threshold"]) {
@@ -113,11 +94,17 @@ static void ApplyIniKeyValue(TrueHDRSettings *s, NSString *section, NSString *ke
 static void ApplyEnvOverridesToSettings(TrueHDRSettings *s) {
     if (const char *p = getenv("TRUEHDR_PRESET")) TrueHDRApplyPreset(s, p);
     if (const char *b = getenv("TRUEHDR_PEAK_BOOST")) s->peakBoost = ClampF((float)atof(b), 1.0f, 12.0f);
+    if (const char *b = getenv("TRUEHDR_PEAK")) s->peakBoost = ClampF((float)atof(b), 1.0f, 12.0f);
+    if (const char *h = getenv("TRUEHDR_HDR")) s->enabled = atoi(h) != 0;
     if (const char *sp = getenv("TRUEHDR_SPLIT")) s->splitEnabled = atoi(sp) != 0;
     if (const char *bn = getenv("TRUEHDR_BYPASS_NATIVE")) s->bypassNativeHdr = atoi(bn) != 0;
-    if (const char *up = getenv("TRUEHDR_UPSCALE")) s->upscaleEnabled = atoi(up) != 0;
-    if (const char *um = getenv("TRUEHDR_UPSCALE_MODE")) s->upscaleMode = ParseUpscaleMode([NSString stringWithUTF8String:um]);
-    if (const char *us = getenv("TRUEHDR_UPSCALE_SHARPNESS")) s->upscaleSharpness = ClampF((float)atof(us), 0.0f, 1.0f);
+}
+
+// TRUEHDR_ENABLE=1 turns TrueHDR on whatever the ini says, on every load including hot reloads.
+static void ApplyForceEnable(TrueHDRSettings *s) {
+    if (const char *e = getenv("TRUEHDR_ENABLE")) {
+        if (atoi(e) != 0) { s->enabled = true; }
+    }
 }
 
 BOOL TrueHDRLoadIni(TrueHDRSettings *settings, uint64_t * _Nullable outMtimeNs, BOOL applyEnv) {
@@ -129,6 +116,7 @@ BOOL TrueHDRLoadIni(TrueHDRSettings *settings, uint64_t * _Nullable outMtimeNs, 
     if (!text) {
         TrueHDRSaveIni(settings, outMtimeNs);
         if (applyEnv) ApplyEnvOverridesToSettings(settings);
+        ApplyForceEnable(settings);
         return NO;
     }
 
@@ -154,6 +142,7 @@ BOOL TrueHDRLoadIni(TrueHDRSettings *settings, uint64_t * _Nullable outMtimeNs, 
 
     if (outMtimeNs) *outMtimeNs = FileMtimeNs(path);
     if (applyEnv) ApplyEnvOverridesToSettings(settings);
+    ApplyForceEnable(settings);
     return YES;
 }
 
@@ -172,17 +161,12 @@ BOOL TrueHDRSaveIni(const TrueHDRSettings *settings, uint64_t * _Nullable outMti
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
 
     NSString *ini = [NSString stringWithFormat:
-        @"; TrueHDR-Game Configuration (ReShade-style live hot-reload)\n"
-        @"; Press Home, Shift+F2, or Opt+G in-game for the interactive overlay HUD.\n\n"
+        @"; TrueHDR-Game Configuration (live hot-reload)\n"
+        @"; Press Opt+G in-game to toggle the overlay HUD.\n\n"
         @"[GENERAL]\n"
         @"Enabled=%d\n"
         @"Preset=%s\n\n"
-        @"[UPSCALE]\n"
-        @"Enabled=%d\n"
-        @"Mode=%s\n"
-        @"Sharpness=%.2f\n\n"
         @"[HDR]\n"
-        @"Enabled=%d\n"
         @"PeakBoost=%.2f\n"
         @"Threshold=%.2f\n"
         @"LocalPunch=%.2f\n"
@@ -200,10 +184,6 @@ BOOL TrueHDRSaveIni(const TrueHDRSettings *settings, uint64_t * _Nullable outMti
         @"HudPosY=%.0f\n",
         settings->enabled ? 1 : 0,
         settings->preset,
-        settings->upscaleEnabled ? 1 : 0,
-        TrueHDRUpscaleModeKey(settings->upscaleMode),
-        settings->upscaleSharpness,
-        settings->hdrEnabled ? 1 : 0,
         settings->peakBoost,
         settings->threshold,
         settings->localPunch,

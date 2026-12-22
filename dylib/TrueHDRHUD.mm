@@ -4,11 +4,12 @@
 #include <algorithm>
 #include <vector>
 
-static constexpr CGFloat kPanelW = 410.0;
-static constexpr CGFloat kPanelH = 576.0;
-static constexpr CGFloat kBannerMaxW = 620.0;
-static constexpr CGFloat kBannerH = 30.0;
+static constexpr CGFloat kPanelW = 392.0;
+static constexpr CGFloat kPanelH = 376.0;
+static constexpr CGFloat kBannerMaxW = 520.0;
+static constexpr CGFloat kBannerH = 28.0;
 static constexpr CGFloat kScale = 2.0;
+static constexpr int kNumSliders = 6;
 
 struct HUDSliderSpec {
     const char *label;
@@ -18,15 +19,13 @@ struct HUDSliderSpec {
     const char *fmt;
 };
 
-static const HUDSliderSpec kSliders[8] = {
-    {"Peak Boost (EDR)",     1.0f,  12.0f, NO,  "%.2fx"},
-    {"Highlight Threshold",  0.15f, 0.88f, NO,  "%.2f"},
-    {"Local Detail Punch",   0.00f, 1.50f, NO,  "%.2f"},
-    {"P3 Gamut Expansion",   0.00f, 1.00f, NO,  "%.2f"},
-    {"Shadow Toe Depth",     0.00f, 0.50f, NO,  "%.2f"},
-    {"APL Headroom Guard",   0.00f, 1.00f, NO,  "%.2f"},
-    {"Upscale Sharpness",    0.00f, 1.00f, YES, "%d%%"},
-    {"Split Wipe Position",  0.05f, 0.95f, YES, "%d%%"},
+static const HUDSliderSpec kSliders[kNumSliders] = {
+    {"Peak Boost",          1.0f,  12.0f, NO,  "%.2fx"},
+    {"Highlight Threshold", 0.15f, 0.88f, NO,  "%.2f"},
+    {"Local Detail Punch",  0.00f, 1.50f, NO,  "%.2f"},
+    {"P3 Gamut Expansion",  0.00f, 1.00f, NO,  "%.2f"},
+    {"Shadow Toe Depth",    0.00f, 0.50f, NO,  "%.2f"},
+    {"APL Headroom Guard",  0.00f, 1.00f, NO,  "%.2f"},
 };
 
 static float GetSliderValue(const TrueHDRSettings &s, int idx) {
@@ -37,8 +36,6 @@ static float GetSliderValue(const TrueHDRSettings &s, int idx) {
         case 3: return s.gamutBoost;
         case 4: return s.shadowDepth;
         case 5: return s.aplGuard;
-        case 6: return s.upscaleSharpness;
-        case 7: return s.splitPos;
         default: return 0.0f;
     }
 }
@@ -52,8 +49,6 @@ static void SetSliderValue(TrueHDRSettings &s, int idx, float v) {
         case 3: s.gamutBoost = c; break;
         case 4: s.shadowDepth = c; break;
         case 5: s.aplGuard = c; break;
-        case 6: s.upscaleSharpness = c; return;
-        case 7: s.splitPos = c; return;
         default: return;
     }
     strlcpy(s.preset, "custom", sizeof(s.preset));
@@ -87,22 +82,20 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
 
     // Telemetry
     uint32_t _texW, _texH;
-    uint32_t _outW, _outH;
     MTLPixelFormat _texFmt;
     float _fps;
     float _gpuMs;
     float _apl;
     float _effPeak;
     float _edrHeadroom;
-    BOOL _upscaleActive;
-    int32_t _upscaleMode;
     NSString *_iniPath;
     NSString *_appName;
 
     // Interaction state
-    int _dragTarget; // -1 none, -2 move panel, 0..7 slider
+    int _dragTarget; // -1 none, -2 move panel, 0..6 slider
     CGPoint _dragStartMouse;
     CGPoint _dragStartHudPos;
+    CGSize _drawViewSize; // render-space view size for accurate hit testing
     TrueHDRSettings _lastRenderedSettings;
 }
 
@@ -146,30 +139,22 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
 
 - (void)updateTelemetryWithWidth:(uint32_t)w
                           height:(uint32_t)h
-                       outWidth:(uint32_t)outW
-                      outHeight:(uint32_t)outH
                      pixelFormat:(MTLPixelFormat)fmt
                              fps:(float)fps
                            gpuMs:(float)gpuMs
                              apl:(float)apl
                          effPeak:(float)effPeak
                      edrHeadroom:(float)headroom
-                   upscaleActive:(BOOL)upscaleActive
-                     upscaleMode:(int32_t)upscaleMode
                          iniPath:(NSString *)iniPath {
     @synchronized (self) {
         _texW = w;
         _texH = h;
-        _outW = outW;
-        _outH = outH;
         _texFmt = fmt;
         _fps = fps;
         _gpuMs = gpuMs;
         _apl = apl;
         _effPeak = effPeak;
         _edrHeadroom = headroom;
-        _upscaleActive = upscaleActive;
-        _upscaleMode = upscaleMode;
         if (iniPath) _iniPath = iniPath;
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
         if (_overlayOpen && now - _lastTelemetryRedraw >= 0.35) {
@@ -247,17 +232,16 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
     [NSGraphicsContext saveGraphicsState];
     [NSGraphicsContext setCurrentContext:nsg];
 
-    NSString *msg = _bannerText ?: @"TrueHDR 1.0  |  Press Home or Shift+F2 for HUD";
+    NSString *msg = _bannerText ?: @"TrueHDR  |  Press Opt+G for HUD";
     NSFont *font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-    CGFloat tw = ceil([msg sizeWithAttributes:@{NSFontAttributeName: font}].width) + 26.0;
-    CGFloat boxW = fmin(kBannerMaxW - 2.0, fmax(200.0, tw));
+    CGFloat tw = ceil([msg sizeWithAttributes:@{NSFontAttributeName: font}].width) + 24.0;
+    CGFloat boxW = fmin(kBannerMaxW - 2.0, fmax(190.0, tw));
 
     [self drawRect:CGRectMake(0.5, 0.5, boxW, kBannerH - 1.0)
             radius:2
-              fill:[NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.93]
-            stroke:[NSColor colorWithSRGBRed:0.24 green:0.29 blue:0.38 alpha:1.0]
+              fill:[NSColor colorWithSRGBRed:0.06 green:0.07 blue:0.09 alpha:0.93]
+            stroke:[NSColor colorWithSRGBRed:0.25 green:0.29 blue:0.36 alpha:0.95]
          lineWidth:1.0];
-    // Classic ReShade steel-blue bottom accent bar
     [self drawRect:CGRectMake(0.5, kBannerH - 2.5, boxW, 2.0)
             radius:0
               fill:[NSColor colorWithSRGBRed:0.26 green:0.59 blue:0.98 alpha:1.0]
@@ -292,60 +276,58 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
     [NSGraphicsContext saveGraphicsState];
     [NSGraphicsContext setCurrentContext:nsg];
 
-    // ReShade / OptiScaler ImGui Dark Steel Palette
-    NSColor *winBg     = [NSColor colorWithSRGBRed:0.085 green:0.095 blue:0.120 alpha:0.94];
-    NSColor *titleBg   = [NSColor colorWithSRGBRed:0.115 green:0.175 blue:0.285 alpha:0.98];
-    NSColor *childBg   = [NSColor colorWithSRGBRed:0.110 green:0.125 blue:0.155 alpha:0.95];
-    NSColor *frameBg   = [NSColor colorWithSRGBRed:0.155 green:0.175 blue:0.215 alpha:1.00];
-    NSColor *borderCol = [NSColor colorWithSRGBRed:0.250 green:0.295 blue:0.375 alpha:0.95];
-    NSColor *blueAc    = [NSColor colorWithSRGBRed:0.255 green:0.560 blue:0.945 alpha:1.00];
-    NSColor *blueFill  = [NSColor colorWithSRGBRed:0.195 green:0.435 blue:0.760 alpha:0.95];
-    NSColor *hdrTag    = [NSColor colorWithSRGBRed:0.200 green:0.750 blue:0.550 alpha:1.00];
-    NSColor *txtMain   = [NSColor colorWithSRGBRed:0.920 green:0.940 blue:0.970 alpha:1.00];
-    NSColor *txtDim    = [NSColor colorWithSRGBRed:0.620 green:0.665 blue:0.740 alpha:1.00];
+    // Classic OptiScaler / Dear ImGui Dark Palette
+    NSColor *winBg     = [NSColor colorWithSRGBRed:0.060 green:0.065 blue:0.082 alpha:0.94];
+    NSColor *titleBg   = [NSColor colorWithSRGBRed:0.110 green:0.215 blue:0.385 alpha:0.98];
+    NSColor *headerBg  = [NSColor colorWithSRGBRed:0.135 green:0.195 blue:0.305 alpha:0.95];
+    NSColor *childBg   = [NSColor colorWithSRGBRed:0.090 green:0.100 blue:0.125 alpha:0.96];
+    NSColor *frameBg   = [NSColor colorWithSRGBRed:0.140 green:0.160 blue:0.200 alpha:1.00];
+    NSColor *borderCol = [NSColor colorWithSRGBRed:0.270 green:0.300 blue:0.365 alpha:0.90];
+    NSColor *blueAc    = [NSColor colorWithSRGBRed:0.260 green:0.590 blue:0.980 alpha:1.00];
+    NSColor *blueFill  = [NSColor colorWithSRGBRed:0.195 green:0.445 blue:0.780 alpha:0.95];
+    NSColor *hdrTag    = [NSColor colorWithSRGBRed:0.220 green:0.780 blue:0.560 alpha:1.00];
+    NSColor *txtMain   = [NSColor colorWithSRGBRed:0.930 green:0.950 blue:0.980 alpha:1.00];
+    NSColor *txtDim    = [NSColor colorWithSRGBRed:0.610 green:0.655 blue:0.730 alpha:1.00];
 
     [self drawRect:CGRectMake(0.5, 0.5, kPanelW - 1.0, kPanelH - 1.0) radius:3 fill:winBg stroke:borderCol lineWidth:1.0];
 
-    // Title Bar (y=1..27)
-    [self drawRect:CGRectMake(1, 1, kPanelW - 2, 26) radius:2 fill:titleBg stroke:nil lineWidth:0];
-    [self drawText:@"TrueHDR 1.0.0  —  Metal EDR + 4K"
-            inRect:CGRectMake(10, 1, 290, 26)
+    // Title Bar (y=1..25)
+    [self drawRect:CGRectMake(1, 1, kPanelW - 2, 24) radius:2 fill:titleBg stroke:nil lineWidth:0];
+    [self drawText:@"TrueHDR"
+            inRect:CGRectMake(10, 1, 180, 24)
               font:[NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold]
              color:txtMain
              align:NSTextAlignmentLeft];
-    NSString *fpsStr = s.showFps ? [NSString stringWithFormat:@"%.0f fps", _fps] : @"HDR";
-    [self drawText:fpsStr
-            inRect:CGRectMake(kPanelW - 88, 1, 56, 26)
-              font:[NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium]
-             color:hdrTag
+    [self drawText:s.enabled ? @"ACTIVE" : @"BYPASS"
+            inRect:CGRectMake(kPanelW - 96, 1, 64, 24)
+              font:[NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightBold]
+             color:s.enabled ? hdrTag : txtDim
              align:NSTextAlignmentRight];
-    [self drawRect:CGRectMake(kPanelW - 25, 4, 19, 19) radius:2 fill:[NSColor colorWithSRGBRed:0.16 green:0.22 blue:0.34 alpha:1.0] stroke:borderCol lineWidth:0.8];
-    [self drawText:@"×" inRect:CGRectMake(kPanelW - 25, 3, 19, 19) font:[NSFont systemFontOfSize:13 weight:NSFontWeightBold] color:txtMain align:NSTextAlignmentCenter];
+    [self drawRect:CGRectMake(kPanelW - 24, 3.5, 18, 18) radius:2 fill:[NSColor colorWithSRGBRed:0.16 green:0.25 blue:0.40 alpha:1.0] stroke:borderCol lineWidth:0.8];
+    [self drawText:@"×" inRect:CGRectMake(kPanelW - 24, 2.5, 18, 18) font:[NSFont systemFontOfSize:12.5 weight:NSFontWeightBold] color:txtMain align:NSTextAlignmentCenter];
 
-    // Info / Statistics strip (y=32..68)
-    [self drawRect:CGRectMake(10, 32, kPanelW - 20, 36) radius:2 fill:childBg stroke:borderCol lineWidth:0.8];
+    // Live Game Telemetry Strip (y=30..64)
+    [self drawRect:CGRectMake(10, 30, kPanelW - 20, 34) radius:2 fill:childBg stroke:borderCol lineWidth:0.8];
     float ms = _fps > 1.0f ? (1000.0f / _fps) : 16.6f;
-    NSString *resStr = (_outW > _texW || _outH > _texH)
-        ? [NSString stringWithFormat:@"%ux%u→%ux%u", _texW, _texH, _outW, _outH]
-        : [NSString stringWithFormat:@"%ux%u", _texW, _texH];
-    NSString *upTag = _upscaleActive ? [NSString stringWithUTF8String:TrueHDRUpscaleModeTitle(_upscaleMode)] : @"1:1";
-    NSString *line1 = [NSString stringWithFormat:@"%@ | %@ | %s → P3 EDR", _appName, resStr, ShortFormatName(_texFmt)];
-    NSString *line2 = [NSString stringWithFormat:@"%.1f ms (GPU %.1f ms) | %@ | Headroom %.1fx", ms, _gpuMs, upTag, _edrHeadroom];
-    [self drawText:line1 inRect:CGRectMake(16, 34, kPanelW - 32, 16) font:[NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightMedium] color:txtMain align:NSTextAlignmentLeft];
-    [self drawText:line2 inRect:CGRectMake(16, 50, kPanelW - 32, 15) font:[NSFont monospacedDigitSystemFontOfSize:9.5 weight:NSFontWeightRegular] color:txtDim align:NSTextAlignmentLeft];
+    NSString *line1 = [NSString stringWithFormat:@"%@  |  %ux%u  |  %s → P3 EDR", _appName, _texW, _texH, ShortFormatName(_texFmt)];
+    NSString *line2 = s.showFps
+        ? [NSString stringWithFormat:@"%.0f fps (%.1f ms)  |  GPU %.1f ms  |  EDR %.1fx", _fps, ms, _gpuMs, _edrHeadroom]
+        : [NSString stringWithFormat:@"GPU %.1f ms  |  EDR %.1fx", _gpuMs, _edrHeadroom];
+    [self drawText:line1 inRect:CGRectMake(16, 32, kPanelW - 32, 15) font:[NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightMedium] color:txtMain align:NSTextAlignmentLeft];
+    [self drawText:line2 inRect:CGRectMake(16, 47, kPanelW - 32, 15) font:[NSFont monospacedDigitSystemFontOfSize:9.5 weight:NSFontWeightRegular] color:txtDim align:NSTextAlignmentLeft];
 
-    // Section Header: Presets (y=75..94)
-    [self drawRect:CGRectMake(10, 75, kPanelW - 20, 19) radius:2 fill:[NSColor colorWithSRGBRed:0.14 green:0.18 blue:0.26 alpha:1.0] stroke:nil lineWidth:0];
-    [self drawText:@"▼  Preset Profile" inRect:CGRectMake(16, 75, 200, 19) font:[NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold] color:txtMain align:NSTextAlignmentLeft];
-    [self drawText:[NSString stringWithUTF8String:s.preset] inRect:CGRectMake(kPanelW - 110, 75, 94, 19) font:[NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightMedium] color:blueAc align:NSTextAlignmentRight];
+    // Section Header: TrueHDR (y=70..89)
+    [self drawRect:CGRectMake(10, 70, kPanelW - 20, 19) radius:2 fill:headerBg stroke:nil lineWidth:0];
+    [self drawText:@"▼  TrueHDR" inRect:CGRectMake(16, 70, 200, 19) font:[NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold] color:txtMain align:NSTextAlignmentLeft];
+    [self drawText:[NSString stringWithUTF8String:s.preset] inRect:CGRectMake(kPanelW - 110, 70, 94, 19) font:[NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightMedium] color:blueAc align:NSTextAlignmentRight];
 
-    // Preset Tabs (y=98..120)
+    // Preset Buttons (y=93..115)
     const char *presets[4] = {"vivid", "natural", "cinema", "comfort"};
     const char *presetTitles[4] = {"Vivid", "Natural", "Cinema", "Comfort"};
     CGFloat btnW = (kPanelW - 20 - 12) / 4.0;
     for (int i = 0; i < 4; i++) {
         BOOL sel = (strcmp(s.preset, presets[i]) == 0);
-        CGRect br = CGRectMake(10 + i * (btnW + 4), 98, btnW, 22);
+        CGRect br = CGRectMake(10 + i * (btnW + 4), 93, btnW, 22);
         [self drawRect:br radius:2 fill:sel ? blueFill : frameBg stroke:sel ? blueAc : borderCol lineWidth:0.8];
         [self drawText:[NSString stringWithUTF8String:presetTitles[i]]
                 inRect:br
@@ -354,57 +336,22 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
                  align:NSTextAlignmentCenter];
     }
 
-    // Checkboxes (y=128..233, 5 x 21pt)
-    const char *tLabels[5] = {
-        "Master Switch  (Opt+M)",
-        "TrueHDR Tone Expansion  (Opt+H)",
-        "4K Upscaling + Sharpening  (Opt+U)",
-        "Split Compare Wipe  SDR | EDR  (Opt+S)",
-        "Bypass Native HDR Content"
-    };
-    bool tVals[5] = {s.enabled, s.hdrEnabled, s.upscaleEnabled, s.splitEnabled, s.bypassNativeHdr};
-    for (int i = 0; i < 5; i++) {
-        CGFloat y = 128 + i * 21;
-        CGRect box = CGRectMake(14, y + 3, 14, 14);
-        [self drawCheckbox:box checked:tVals[i] frameCol:borderCol bgCol:frameBg checkCol:blueAc];
-        [self drawText:[NSString stringWithUTF8String:tLabels[i]]
-                inRect:CGRectMake(35, y, kPanelW - 50, 20)
-                  font:[NSFont systemFontOfSize:11 weight:NSFontWeightRegular]
-                 color:txtMain
-                 align:NSTextAlignmentLeft];
-    }
-
-    // Upscale Mode selector (y=237..261)
-    [self drawText:@"Upscale Mode"
-            inRect:CGRectMake(14, 237, 96, 22)
-              font:[NSFont systemFontOfSize:11 weight:NSFontWeightMedium]
-             color:txtDim
+    // Enable Checkbox (y=121..142)
+    CGRect box = CGRectMake(14, 124, 14, 14);
+    [self drawCheckbox:box checked:s.enabled frameCol:borderCol bgCol:frameBg checkCol:blueAc];
+    [self drawText:@"Enable TrueHDR"
+            inRect:CGRectMake(35, 121, kPanelW - 50, 20)
+              font:[NSFont systemFontOfSize:11 weight:NSFontWeightRegular]
+             color:txtMain
              align:NSTextAlignmentLeft];
-    const char *upTitles[3] = {"Spatial 4K", "AI Fast", "AI Quality"};
-    CGFloat modeW = (kPanelW - 122 - 8) / 3.0;
-    for (int i = 0; i < 3; i++) {
-        BOOL sel = (s.upscaleMode == i);
-        CGRect mr = CGRectMake(112 + i * (modeW + 4), 237, modeW, 22);
-        [self drawRect:mr radius:2 fill:sel ? blueFill : frameBg stroke:sel ? blueAc : borderCol lineWidth:0.8];
-        [self drawText:[NSString stringWithUTF8String:upTitles[i]]
-                inRect:mr
-                  font:[NSFont systemFontOfSize:10.5 weight:sel ? NSFontWeightSemibold : NSFontWeightRegular]
-                 color:txtMain
-                 align:NSTextAlignmentCenter];
-    }
 
-    // Section Header: Uniform Parameters (y=269..288)
-    [self drawRect:CGRectMake(10, 269, kPanelW - 20, 19) radius:2 fill:[NSColor colorWithSRGBRed:0.14 green:0.18 blue:0.26 alpha:1.0] stroke:nil lineWidth:0];
-    [self drawText:@"▼  Uniform Parameters" inRect:CGRectMake(16, 269, 220, 19) font:[NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold] color:txtMain align:NSTextAlignmentLeft];
-    [self drawText:(s.enabled && (s.hdrEnabled || s.upscaleEnabled)) ? @"ACTIVE" : @"BYPASS"
-            inRect:CGRectMake(kPanelW - 90, 269, 74, 19)
-              font:[NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightBold]
-             color:(s.enabled && (s.hdrEnabled || s.upscaleEnabled)) ? hdrTag : txtDim
-             align:NSTextAlignmentRight];
+    // Section Header: Tone Mapping (y=148..167)
+    [self drawRect:CGRectMake(10, 148, kPanelW - 20, 19) radius:2 fill:headerBg stroke:nil lineWidth:0];
+    [self drawText:@"▼  Tone Mapping" inRect:CGRectMake(16, 148, 220, 19) font:[NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold] color:txtMain align:NSTextAlignmentLeft];
 
-    // ImGui-style Sliders (y=293..501, 8 x 26pt: bar on left 224pt, label on right)
-    for (int i = 0; i < 8; i++) {
-        CGFloat y = 293 + i * 26;
+    // ImGui-style Sliders (y=172..328, 6 x 26pt: bar on left 214pt, label on right)
+    for (int i = 0; i < kNumSliders; i++) {
+        CGFloat y = 172 + i * 26;
         float val = GetSliderValue(s, i);
         float t = (val - kSliders[i].minVal) / (kSliders[i].maxVal - kSliders[i].minVal);
         t = fminf(1.0f, fmaxf(0.0f, t));
@@ -413,7 +360,7 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
             ? [NSString stringWithFormat:@"%d%%", (int)roundf(val * 100.0f)]
             : [NSString stringWithFormat:[NSString stringWithUTF8String:kSliders[i].fmt], val];
 
-        CGRect track = CGRectMake(12, y + 2, 224, 19);
+        CGRect track = CGRectMake(12, y + 2, 214, 19);
         [self drawRect:track radius:2 fill:frameBg stroke:borderCol lineWidth:0.8];
         CGFloat fillW = fmax(2.0, (track.size.width - 2.0) * t);
         [self drawRect:CGRectMake(track.origin.x + 1, track.origin.y + 1, fillW, track.size.height - 2)
@@ -434,17 +381,17 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
                  color:txtMain
                  align:NSTextAlignmentCenter];
         [self drawText:[NSString stringWithUTF8String:kSliders[i].label]
-                inRect:CGRectMake(244, y + 1, kPanelW - 254, 20)
+                inRect:CGRectMake(234, y + 1, kPanelW - 244, 20)
                   font:[NSFont systemFontOfSize:11 weight:NSFontWeightRegular]
                  color:txtMain
                  align:NSTextAlignmentLeft];
     }
 
-    // Footer action buttons (y=508..532)
-    const char *actTitles[3] = {"Reload INI", "Save INI", "Reset Defaults"};
+    // Footer action buttons (y=332..354)
+    const char *actTitles[3] = {"Reload INI", "Save INI", "Reset"};
     CGFloat actW = (kPanelW - 20 - 8) / 3.0;
     for (int i = 0; i < 3; i++) {
-        CGRect ar = CGRectMake(10 + i * (actW + 4), 508, actW, 24);
+        CGRect ar = CGRectMake(10 + i * (actW + 4), 332, actW, 22);
         [self drawRect:ar radius:2 fill:frameBg stroke:borderCol lineWidth:0.8];
         [self drawText:[NSString stringWithUTF8String:actTitles[i]]
                 inRect:ar
@@ -453,17 +400,12 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
                  align:NSTextAlignmentCenter];
     }
 
-    // INI Path + Key Hint (y=538..568)
-    [self drawText:[NSString stringWithFormat:@"INI: %@", _iniPath]
-            inRect:CGRectMake(12, 538, kPanelW - 24, 15)
-              font:[NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightRegular]
-             color:txtDim
-             align:NSTextAlignmentLeft];
-    [self drawText:@"Home / Shift+F2 / Opt+G: HUD   •   Opt+U: 4K   •   Opt+Drag: Split Wipe"
-            inRect:CGRectMake(12, 553, kPanelW - 24, 14)
+    // Single Key Shortcut Hint (y=358..372)
+    [self drawText:@"Opt+G: Toggle HUD   •   Esc: Close"
+            inRect:CGRectMake(12, 358, kPanelW - 24, 14)
               font:[NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular]
              color:txtDim
-             align:NSTextAlignmentLeft];
+             align:NSTextAlignmentCenter];
 
     [NSGraphicsContext restoreGraphicsState];
     CGContextRelease(ctx);
@@ -485,6 +427,7 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
                 [self renderPanelTextureLocked:settings];
             }
             if (!_panelTex) return q;
+            _drawViewSize = CGSizeMake(viewW, viewH);
             CGFloat scaleFit = fmin(1.0, fmin((viewW - 16.0) / kPanelW, (viewH - 16.0) / kPanelH));
             CGFloat drawW = kPanelW * scaleFit;
             CGFloat drawH = kPanelH * scaleFit;
@@ -536,10 +479,8 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
         NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
         NSEventModifierFlags cleanMods = mods & (NSEventModifierFlagOption | NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagShift);
         unsigned short kc = event.keyCode;
-        BOOL isHome = (kc == kVK_Home) && (cleanMods == 0 || cleanMods == NSEventModifierFlagFunction);
-        BOOL isShiftF2 = (kc == kVK_F2) && ((cleanMods & ~NSEventModifierFlagFunction) == NSEventModifierFlagShift);
-        BOOL isOptG = (kc == kVK_ANSI_G) && (cleanMods == NSEventModifierFlagOption);
-        if (isHome || isShiftF2 || isOptG) {
+        // Single dedicated HUD toggle shortcut: Opt+G
+        if (kc == kVK_ANSI_G && cleanMods == NSEventModifierFlagOption) {
             [self toggleOverlay];
             return YES;
         }
@@ -564,6 +505,14 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
     CGPoint pt = [cv convertPoint:winPt fromView:nil];
     CGFloat mx = pt.x;
     CGFloat my = cv.isFlipped ? pt.y : (vs.height - pt.y);
+    // Map pointer into the Metal layer's render space so hit boxes align in both native and Wine windows.
+    CGSize ds;
+    @synchronized (self) { ds = _drawViewSize; }
+    if (ds.width > 1.0 && ds.height > 1.0) {
+        mx = mx / vs.width * ds.width;
+        my = my / vs.height * ds.height;
+        vs = ds;
+    }
 
     CGFloat scaleFit = fmin(1.0, fmin((vs.width - 16.0) / kPanelW, (vs.height - 16.0) / kPanelH));
     CGFloat drawW = kPanelW * scaleFit;
@@ -588,8 +537,8 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
             if (outChanged) *outChanged = YES;
             return YES;
         }
-        if (_dragTarget >= 0 && _dragTarget < 8) {
-            float t = (float)((lx - 12.0) / 224.0);
+        if (_dragTarget >= 0 && _dragTarget < kNumSliders) {
+            float t = (float)((lx - 12.0) / 214.0);
             t = fminf(1.0f, fmaxf(0.0f, t));
             float val = kSliders[_dragTarget].minVal + t * (kSliders[_dragTarget].maxVal - kSliders[_dragTarget].minVal);
             SetSliderValue(settings, _dragTarget, val);
@@ -603,21 +552,21 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
     if (!inside) return NO;
 
     // Close button [×]
-    if (lx >= kPanelW - 28 && lx <= kPanelW - 4 && ly >= 2 && ly <= 26) {
+    if (lx >= kPanelW - 26 && lx <= kPanelW - 4 && ly >= 2 && ly <= 24) {
         [self toggleOverlay];
         return YES;
     }
 
     // Titlebar drag
-    if (ly <= 28) {
+    if (ly <= 26) {
         _dragTarget = -2;
         _dragStartMouse = CGPointMake(mx, my);
         _dragStartHudPos = CGPointMake(hx, hy);
         return YES;
     }
 
-    // Presets (y=98..120)
-    if (ly >= 98 && ly <= 122) {
+    // Presets (y=93..115)
+    if (ly >= 93 && ly <= 116) {
         const char *presets[4] = {"vivid", "natural", "cinema", "comfort"};
         CGFloat btnW = (kPanelW - 20 - 12) / 4.0;
         for (int i = 0; i < 4; i++) {
@@ -631,41 +580,20 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
         }
     }
 
-    // Checkboxes (y=128..233, 5 items)
-    if (ly >= 128 && ly < 233) {
-        int idx = (int)((ly - 128) / 21);
-        if (idx >= 0 && idx < 5) {
-            if (idx == 0) settings.enabled = !settings.enabled;
-            else if (idx == 1) settings.hdrEnabled = !settings.hdrEnabled;
-            else if (idx == 2) settings.upscaleEnabled = !settings.upscaleEnabled;
-            else if (idx == 3) settings.splitEnabled = !settings.splitEnabled;
-            else settings.bypassNativeHdr = !settings.bypassNativeHdr;
-            if (outChanged) *outChanged = YES;
-            if (outSave) *outSave = YES;
-            return YES;
-        }
+    // Enable Checkbox (y=121..142)
+    if (ly >= 121 && ly < 142) {
+        settings.enabled = !settings.enabled;
+        if (outChanged) *outChanged = YES;
+        if (outSave) *outSave = YES;
+        return YES;
     }
 
-    // Upscale Mode selector (y=237..261)
-    if (ly >= 237 && ly <= 261) {
-        CGFloat modeW = (kPanelW - 122 - 8) / 3.0;
-        for (int i = 0; i < 3; i++) {
-            CGFloat mx0 = 112 + i * (modeW + 4);
-            if (lx >= mx0 && lx <= mx0 + modeW) {
-                settings.upscaleMode = i;
-                if (outChanged) *outChanged = YES;
-                if (outSave) *outSave = YES;
-                return YES;
-            }
-        }
-    }
-
-    // Sliders (y=293..501, 8 items)
-    if (ly >= 293 && ly < 501 && lx >= 10 && lx <= 242) {
-        int idx = (int)((ly - 293) / 26);
-        if (idx >= 0 && idx < 8) {
+    // Sliders (y=172..328, 6 items)
+    if (ly >= 172 && ly < 328 && lx >= 10 && lx <= 232) {
+        int idx = (int)((ly - 172) / 26);
+        if (idx >= 0 && idx < kNumSliders) {
             _dragTarget = idx;
-            float t = (float)((lx - 12.0) / 224.0);
+            float t = (float)((lx - 12.0) / 214.0);
             t = fminf(1.0f, fmaxf(0.0f, t));
             float val = kSliders[idx].minVal + t * (kSliders[idx].maxVal - kSliders[idx].minVal);
             SetSliderValue(settings, idx, val);
@@ -674,8 +602,8 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
         }
     }
 
-    // Footer buttons (y=508..534)
-    if (ly >= 508 && ly <= 534) {
+    // Footer buttons (y=332..354)
+    if (ly >= 332 && ly <= 356) {
         CGFloat actW = (kPanelW - 20 - 8) / 3.0;
         for (int i = 0; i < 3; i++) {
             CGFloat ax = 10 + i * (actW + 4);

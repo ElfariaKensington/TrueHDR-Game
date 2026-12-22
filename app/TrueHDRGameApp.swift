@@ -4,10 +4,6 @@ import UniformTypeIdentifiers
 
 struct ConfigModel: Codable, Equatable {
     var enabled: Bool = true
-    var hdrEnabled: Bool = true
-    var upscaleEnabled: Bool = true
-    var upscaleMode: String = "spatial"
-    var upscaleSharpness: Double = 0.50
     var peakBoost: Double = 6.0
     var threshold: Double = 0.46
     var localPunch: Double = 0.70
@@ -25,12 +21,8 @@ struct StatusModel: Codable {
     var app: String = ""
     var width: Int = 0
     var height: Int = 0
-    var outputWidth: Int?
-    var outputHeight: Int?
     var pixelFormat: Int = 0
     var active: Bool = false
-    var upscaleActive: Bool?
-    var upscaleMode: String?
     var gpuMs: Double?
     var updatedAt: Double = 0
 }
@@ -91,14 +83,8 @@ final class TrueHDRController: ObservableObject {
             let b = ["1", "true", "yes", "on"].contains(v.lowercased())
             let d = Double(v) ?? 0.0
             switch "\(section).\(k)" {
-            case "general.enabled": parsed.enabled = b
+            case "general.enabled", "hdr.enabled": parsed.enabled = b
             case "general.preset": parsed.preset = v.lowercased()
-            case "upscale.enabled": parsed.upscaleEnabled = b
-            case "upscale.mode":
-                let ml = v.lowercased()
-                parsed.upscaleMode = (ml == "fast" || ml == "quality" || ml == "spatial") ? ml : "spatial"
-            case "upscale.sharpness": parsed.upscaleSharpness = min(1.0, max(0.0, d))
-            case "hdr.enabled": parsed.hdrEnabled = b
             case "hdr.peakboost": parsed.peakBoost = min(12.0, max(1.0, d))
             case "hdr.threshold": parsed.threshold = min(0.88, max(0.15, d))
             case "hdr.localpunch": parsed.localPunch = min(1.5, max(0.0, d))
@@ -119,20 +105,14 @@ final class TrueHDRController: ObservableObject {
     func saveConfig() {
         guard !suppressSave else { return }
         let ini = """
-        ; TrueHDR-Game Configuration (ReShade-style live hot-reload)
-        ; Press Home, Shift+F2, or Opt+G in-game for the interactive overlay HUD.
+        ; TrueHDR-Game Configuration (live hot-reload)
+        ; Press Opt+G in-game to toggle the overlay HUD.
 
         [GENERAL]
         Enabled=\(cfg.enabled ? 1 : 0)
         Preset=\(cfg.preset)
 
-        [UPSCALE]
-        Enabled=\(cfg.upscaleEnabled ? 1 : 0)
-        Mode=\(cfg.upscaleMode)
-        Sharpness=\(String(format: "%.2f", cfg.upscaleSharpness))
-
         [HDR]
-        Enabled=\(cfg.hdrEnabled ? 1 : 0)
         PeakBoost=\(String(format: "%.2f", cfg.peakBoost))
         Threshold=\(String(format: "%.2f", cfg.threshold))
         LocalPunch=\(String(format: "%.2f", cfg.localPunch))
@@ -188,7 +168,6 @@ final class TrueHDRController: ObservableObject {
         let bundleRes = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/libTrueHDR.dylib").path
         let exeSibling = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("libTrueHDR.dylib").path
         let candidates = [bundleRes, exeSibling].compactMap { $0 } + [
-            "/Users/elfaria/.gemini/antigravity/scratch/TrueHDR-Game/build/libTrueHDR.dylib",
             "/usr/local/lib/libTrueHDR.dylib"
         ]
         return candidates.first { FileManager.default.fileExists(atPath: $0) }
@@ -268,12 +247,8 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("TrueHDR Game").font(.headline)
                     if let st = ctrl.status {
-                        let ow = st.outputWidth ?? st.width
-                        let oh = st.outputHeight ?? st.height
-                        let res = (ow > st.width || oh > st.height) ? "\(st.width)×\(st.height) → \(ow)×\(oh)" : "\(st.width)×\(st.height)"
                         let hdrTxt = st.active ? "EDR" : "SDR"
-                        let upTxt = (st.upscaleActive == true) ? " • \(st.upscaleMode ?? "spatial")" : ""
-                        Text("\(st.app) • \(res) • \(hdrTxt)\(upTxt)")
+                        Text("\(st.app) • \(st.width)×\(st.height) • \(hdrTxt)")
                             .font(.caption).foregroundColor(.green)
                     } else {
                         Text("No hooked Metal game detected")
@@ -290,39 +265,6 @@ struct ContentView: View {
             HStack {
                 Button("Launch Game (.app / .exe)…") { ctrl.pickAndLaunchGame() }
                     .buttonStyle(.borderedProminent)
-                Toggle("HDR", isOn: Binding(
-                    get: { ctrl.cfg.hdrEnabled },
-                    set: { ctrl.cfg.hdrEnabled = $0; ctrl.saveConfig() }
-                ))
-                Toggle("4K Upscale", isOn: Binding(
-                    get: { ctrl.cfg.upscaleEnabled },
-                    set: { ctrl.cfg.upscaleEnabled = $0; ctrl.saveConfig() }
-                ))
-            }
-            if ctrl.cfg.upscaleEnabled {
-                HStack(spacing: 8) {
-                    Text("Upscaler").font(.caption).foregroundColor(.secondary)
-                    Picker("", selection: Binding(
-                        get: { ctrl.cfg.upscaleMode },
-                        set: { ctrl.cfg.upscaleMode = $0; ctrl.saveConfig() }
-                    )) {
-                        Text("Spatial 4K").tag("spatial")
-                        Text("AI Fast").tag("fast")
-                        Text("AI Quality").tag("quality")
-                    }
-                    .pickerStyle(.segmented)
-                }
-                VStack(spacing: 2) {
-                    HStack {
-                        Text("Upscale Sharpness").font(.caption)
-                        Spacer()
-                        Text(String(format: "%.0f%%", ctrl.cfg.upscaleSharpness * 100)).font(.caption.monospacedDigit()).foregroundColor(.orange)
-                    }
-                    Slider(value: Binding(
-                        get: { ctrl.cfg.upscaleSharpness },
-                        set: { ctrl.cfg.upscaleSharpness = $0; ctrl.saveConfig() }
-                    ), in: 0.0...1.0, step: 0.02)
-                }
             }
             if !ctrl.lastLaunchNote.isEmpty {
                 Text(ctrl.lastLaunchNote).font(.caption2).foregroundColor(.secondary)
@@ -360,7 +302,7 @@ struct ContentView: View {
             ))
 
             HStack {
-                Text("⌥M Master • ⌥H HDR • ⌥U 4K • ⌥S Split • ⌥P Preset • ⌥↑↓ Peak")
+                Text("In-game HUD: ⌥G (Opt+G)")
                     .font(.caption2).foregroundColor(.secondary)
                 Spacer()
                 Button("Reset") { ctrl.reset() }.buttonStyle(.link)
