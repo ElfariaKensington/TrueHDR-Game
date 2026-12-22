@@ -526,7 +526,6 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
     if (type == NSEventTypeLeftMouseUp) {
         BOOL wasDragging = (_dragTarget != -1);
         _dragTarget = -1;
-        if (wasDragging && outSave) *outSave = YES;
         return wasDragging || inside;
     }
 
@@ -574,7 +573,6 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
             if (lx >= bx && lx <= bx + btnW) {
                 TrueHDRApplyPreset(&settings, presets[i]);
                 if (outChanged) *outChanged = YES;
-                if (outSave) *outSave = YES;
                 return YES;
             }
         }
@@ -584,7 +582,6 @@ static const char *ShortFormatName(MTLPixelFormat fmt) {
     if (ly >= 121 && ly < 142) {
         settings.enabled = !settings.enabled;
         if (outChanged) *outChanged = YES;
-        if (outSave) *outSave = YES;
         return YES;
     }
 

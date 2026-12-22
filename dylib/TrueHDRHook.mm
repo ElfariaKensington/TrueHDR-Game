@@ -95,7 +95,17 @@ static TrueHDRSettings SnapshotSettings(void) {
 }
 
 static void ConfigNotificationCallback(CFNotificationCenterRef, void *, CFNotificationName, const void *, CFDictionaryRef) {
-    LoadConfig(NO);
+    os_unfair_lock_lock(&gCfgLock);
+    TrueHDRSettings updated = gSettings;
+    uint64_t mtime = gIniMtimeNs;
+    os_unfair_lock_unlock(&gCfgLock);
+    if (TrueHDRReloadIniIfChanged(&updated, &mtime)) {
+        os_unfair_lock_lock(&gCfgLock);
+        gSettings = updated;
+        gIniMtimeNs = mtime;
+        gLastIniPoll = CFAbsoluteTimeGetCurrent();
+        os_unfair_lock_unlock(&gCfgLock);
+    }
 }
 
 static void MaybeWriteStatus(uint32_t width,

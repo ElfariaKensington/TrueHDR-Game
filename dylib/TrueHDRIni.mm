@@ -95,16 +95,12 @@ static void ApplyEnvOverridesToSettings(TrueHDRSettings *s) {
     if (const char *p = getenv("TRUEHDR_PRESET")) TrueHDRApplyPreset(s, p);
     if (const char *b = getenv("TRUEHDR_PEAK_BOOST")) s->peakBoost = ClampF((float)atof(b), 1.0f, 12.0f);
     if (const char *b = getenv("TRUEHDR_PEAK")) s->peakBoost = ClampF((float)atof(b), 1.0f, 12.0f);
+    if (const char *e = getenv("TRUEHDR_ENABLE")) {
+        if (atoi(e) != 0) s->enabled = true;
+    }
     if (const char *h = getenv("TRUEHDR_HDR")) s->enabled = atoi(h) != 0;
     if (const char *sp = getenv("TRUEHDR_SPLIT")) s->splitEnabled = atoi(sp) != 0;
     if (const char *bn = getenv("TRUEHDR_BYPASS_NATIVE")) s->bypassNativeHdr = atoi(bn) != 0;
-}
-
-// TRUEHDR_ENABLE=1 turns TrueHDR on whatever the ini says, on every load including hot reloads.
-static void ApplyForceEnable(TrueHDRSettings *s) {
-    if (const char *e = getenv("TRUEHDR_ENABLE")) {
-        if (atoi(e) != 0) { s->enabled = true; }
-    }
 }
 
 BOOL TrueHDRLoadIni(TrueHDRSettings *settings, uint64_t * _Nullable outMtimeNs, BOOL applyEnv) {
@@ -116,7 +112,6 @@ BOOL TrueHDRLoadIni(TrueHDRSettings *settings, uint64_t * _Nullable outMtimeNs, 
     if (!text) {
         TrueHDRSaveIni(settings, outMtimeNs);
         if (applyEnv) ApplyEnvOverridesToSettings(settings);
-        ApplyForceEnable(settings);
         return NO;
     }
 
@@ -142,7 +137,6 @@ BOOL TrueHDRLoadIni(TrueHDRSettings *settings, uint64_t * _Nullable outMtimeNs, 
 
     if (outMtimeNs) *outMtimeNs = FileMtimeNs(path);
     if (applyEnv) ApplyEnvOverridesToSettings(settings);
-    ApplyForceEnable(settings);
     return YES;
 }
 
