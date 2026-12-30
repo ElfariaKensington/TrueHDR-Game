@@ -4,7 +4,7 @@
 #include <os/lock.h>
 #include <math.h>
 #include <algorithm>
-#include "TrueHDRMetallib.h"
+#include "TrueHDRSource.h"
 
 static constexpr uint32_t kCellSize = 8;
 static constexpr size_t kStateBytes = 176;
@@ -74,12 +74,12 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     if (p) return p;
 
     NSError *err = nil;
-    dispatch_data_t data = dispatch_data_create(kTrueHDRMetallibBytes, kTrueHDRMetallibLength,
-                                                dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
-                                                DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    id<MTLLibrary> lib = [device newLibraryWithData:data error:&err];
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion3_0;
+    id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:kTrueHDRSource]
+                                               options:options error:&err];
     if (!lib) {
-        NSLog(@"[TrueHDR-Game] Failed to load metallib: %@", err);
+        NSLog(@"[TrueHDR-Game] Failed to compile Metal shaders: %@", err);
         return nil;
     }
 
@@ -89,7 +89,7 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     id<MTLFunction> fnVS = [lib newFunctionWithName:@"vsMain"];
     id<MTLFunction> fnFS = [lib newFunctionWithName:@"fsTrueHDR"];
     if (!fnAna || !fnStats || !fnMap || !fnVS || !fnFS) {
-        NSLog(@"[TrueHDR-Game] Missing shader function(s) in metallib");
+        NSLog(@"[TrueHDR-Game] Missing shader function(s) in Metal library");
         return nil;
     }
 
@@ -135,6 +135,10 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     }
     os_unfair_lock_unlock(&gPipeLock);
     return existing;
+}
+
+BOOL TrueHDRPipelinesReady(id<MTLDevice> device) {
+    return GetPipelinesForDevice(device) != nil;
 }
 
 @implementation TrueHDRLayerContext {
@@ -410,6 +414,7 @@ static TrueHDRDevicePipelines *GetPipelinesForDevice(id<MTLDevice> device) {
     id<MTLBuffer> sceneBuf = _sceneBuf;
     uint32_t gw = _groupsW, gh = _groupsH;
     float gpuMsCur = _gpuMsEma;
+    _lastGpuMs = gpuMsCur;
     os_unfair_lock_unlock(&_lock);
 
     if (hdrActive) {

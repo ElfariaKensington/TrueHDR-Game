@@ -42,6 +42,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+BOOL TrueHDRPipelinesReady(id<MTLDevice> device);
 BOOL TrueHDRPixelFormatIsLinear(MTLPixelFormat fmt);
 BOOL TrueHDRPixelFormatIsSupportedSwapchain(MTLPixelFormat fmt);
 

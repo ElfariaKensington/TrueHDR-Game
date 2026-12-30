@@ -21,6 +21,10 @@ int main(int argc, const char **argv) {
         int x0 = atoi(argv[4]), y0 = atoi(argv[5]), x1 = atoi(argv[6]), y1 = atoi(argv[7]);
         if (!data || (int)data.length < w * h * 4) { fprintf(stderr, "bad frame\n"); return 2; }
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev || !TrueHDRPipelinesReady(dev)) {
+            fprintf(stderr, "Metal pipeline initialization failed\n");
+            return 1;
+        }
         TrueHDRLayerContext *ctx = [[TrueHDRLayerContext alloc] initWithDevice:dev];
         ctx.edrHeadroom = 16.0f;
 
@@ -42,6 +46,10 @@ int main(int argc, const char **argv) {
             [ctx encodeTrueHDR:cb sourceTex:src destTex:dst settings:s isLinearInput:NO];
             [cb commit];
             [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                NSLog(@"Metal command failed: %@", cb.error);
+                return 1;
+            }
             usleep(16000);
         }
         std::vector<__fp16> px((size_t)w * h * 4);
@@ -67,6 +75,10 @@ int main(int argc, const char **argv) {
             int i = y * w + x;
             float l = lin(i);
             if (l > 0.25f && l < 0.8f) { edgeN++; if (out(i) > med * 1.001f) rim++; }
+        }
+        if (!core.empty() && (!std::isfinite(med) || med < 0.1f)) {
+            fprintf(stderr, "Visible white input produced a black or invalid frame\n");
+            return 1;
         }
         float spread = core.empty() ? 0 : (core.back() - core.front()) / med;
         printf("peak %.3f  core median %.3f  core spread %.4f  rim inversion %.4f  (%zu core px)\n",

@@ -167,6 +167,8 @@ static TrueHDRLayerContext *GetOrCreateLayerContext(CAMetalLayer *layer) {
     if (!layer || ![layer isKindOfClass:[CAMetalLayer class]]) return nil;
     TrueHDRLayerContext *ctx = objc_getAssociatedObject(layer, kLayerCtxKey);
     if (!ctx) {
+        // Preserve the game's own swapchain if this device cannot run our shaders.
+        if (!TrueHDRPipelinesReady(layer.device ?: MTLCreateSystemDefaultDevice())) return nil;
         ctx = [[TrueHDRLayerContext alloc] initWithDevice:layer.device];
         objc_setAssociatedObject(layer, kLayerCtxKey, ctx, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         RegisterLayer(layer);
@@ -747,6 +749,16 @@ static const GLFns *GetGLFns(void) {
     return fn.ready ? &fn : nullptr;
 }
 
+// This mouse-transparent child must track the GL view exactly. AppKit's
+// standard window constraint moves it below the menu bar even in full screen.
+@interface TrueHDRGLWindow : NSWindow
+@end
+@implementation TrueHDRGLWindow
+- (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen {
+    return frame;
+}
+@end
+
 @interface TrueHDRMetalView : NSView
 @end
 
@@ -782,6 +794,7 @@ static const GLFns *GetGLFns(void) {
 @property (nonatomic, assign) CGFloat viewScale;
 @property (nonatomic, assign) BOOL wantsBestRes;
 @property (nonatomic, assign) BOOL setupQueued;
+@property (atomic, assign) BOOL hasFrame;
 @property (nonatomic, assign) CFAbsoluteTime lastSyncTime;
 @end
 
@@ -901,6 +914,9 @@ static void EnsureGLSurfaceLocked(TrueHDRGLBridge *b, CGLContextObj cgl, uint32_
 }
 
 static void AttachMetalOverlayOnMain(TrueHDRGLBridge *b, NSView *view) {
+    os_unfair_lock_lock(&b->_lock);
+    b.setupQueued = NO;
+    os_unfair_lock_unlock(&b->_lock);
     NSWindow *parentWin = view ? view.window : nil;
     if (!view || !parentWin) return;
 
@@ -913,15 +929,19 @@ static void AttachMetalOverlayOnMain(TrueHDRGLBridge *b, NSView *view) {
         atomic_store(&gCachedHeadroom, (float)fmax(1.0, scr.maximumExtendedDynamicRangeColorComponentValue));
     }
     CGFloat scale = fmax(1.0, parentWin.backingScaleFactor);
+    id<MTLDevice> dev = b.device ?: MTLCreateSystemDefaultDevice();
+    if (!dev || !TrueHDRPipelinesReady(dev)) return;
 
     os_unfair_lock_lock(&b->_lock);
     NSWindow *ovWin = b.overlayWindow;
     CAMetalLayer *ml = b.metalLayer;
     if (!ovWin || !ml) {
-        ovWin = [[NSWindow alloc] initWithContentRect:scrRect
+        ovWin = [[TrueHDRGLWindow alloc] initWithContentRect:scrRect
                                             styleMask:NSWindowStyleMaskBorderless
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
+        // Keep the original GL frame visible until Metal has produced output.
+        ovWin.alphaValue = 0.0;
         ovWin.opaque = YES;
         ovWin.backgroundColor = [NSColor blackColor];
         ovWin.ignoresMouseEvents = YES;
@@ -940,7 +960,6 @@ static void AttachMetalOverlayOnMain(TrueHDRGLBridge *b, NSView *view) {
         ml.contentsScale = scale;
         ml.opaque = YES;
 
-        id<MTLDevice> dev = b.device ?: MTLCreateSystemDefaultDevice();
         b.device = dev;
         if (orig_setDevice) orig_setDevice(ml, @selector(setDevice:), dev);
         else ml.device = dev;
@@ -962,7 +981,6 @@ static void AttachMetalOverlayOnMain(TrueHDRGLBridge *b, NSView *view) {
     b.viewPts = scrRect.size;
     b.viewScale = scale;
     b.wantsBestRes = [view wantsBestResolutionOpenGLSurface];
-    b.setupQueued = NO;
     os_unfair_lock_unlock(&b->_lock);
 
     if (!parentWin.visible) {
@@ -1070,7 +1088,8 @@ static void HandleGLFlush(id self, SEL _cmd, void (*origFn)(id, SEL)) {
             srcH = (uint32_t)bsz[1];
         }
     }
-    if (srcW == 0 || srcH == 0) {
+    const bool hasBackingSize = srcW != 0 && srcH != 0;
+    if (!hasBackingSize) {
         if (onMain && view) {
             CGSize pts = view.bounds.size;
             CGSize px = [view wantsBestResolutionOpenGLSurface] ? [view convertSizeToBacking:pts] : pts;
@@ -1137,12 +1156,20 @@ static void HandleGLFlush(id self, SEL _cmd, void (*origFn)(id, SEL)) {
         if (scissorOn && gl->disable) gl->disable(GL_SCISSOR_TEST_VAL);
         if (srgbOn && gl->disable) gl->disable(GL_FRAMEBUFFER_SRGB_VAL);
 
-        GLint dbl = 1;
-        CGLPixelFormatObj pf = CGLGetPixelFormat(cgl);
-        if (pf) CGLDescribePixelFormat(pf, 0, kCGLPFADoubleBuffer, &dbl);
-
-        gl->bindFramebuffer(GL_READ_FRAMEBUFFER_VAL, 0);
-        if (gl->readBuffer) gl->readBuffer(dbl ? GL_BACK_VAL : GL_FRONT_VAL);
+        // Wine presents a virtual desktop by blitting its full-size read FBO
+        // into the Mac window. FBO 0 then only contains a host-sized image in
+        // the lower left. Keep the original read attachment for this blit.
+        constexpr int32_t GL_COLOR_ATTACHMENT0_VAL = 0x8CE0;
+        const bool wineBlit = hasBackingSize && prevReadFbo != 0 && prevDrawFbo == 0 &&
+                              prevReadBuf == GL_COLOR_ATTACHMENT0_VAL &&
+                              [glCtx isKindOfClass:NSClassFromString(@"WineOpenGLContext")];
+        if (!wineBlit) {
+            GLint dbl = 1;
+            CGLPixelFormatObj pf = CGLGetPixelFormat(cgl);
+            if (pf) CGLDescribePixelFormat(pf, 0, kCGLPFADoubleBuffer, &dbl);
+            gl->bindFramebuffer(GL_READ_FRAMEBUFFER_VAL, 0);
+            if (gl->readBuffer) gl->readBuffer(dbl ? GL_BACK_VAL : GL_FRONT_VAL);
+        }
         gl->bindFramebuffer(GL_DRAW_FRAMEBUFFER_VAL, glFbo);
         gl->blitFramebuffer(0, 0, (int)srcW, (int)srcH,
                             0, (int)srcH, (int)srcW, 0,
@@ -1152,9 +1179,11 @@ static void HandleGLFlush(id self, SEL _cmd, void (*origFn)(id, SEL)) {
 
         if (srgbOn && gl->enable) gl->enable(GL_FRAMEBUFFER_SRGB_VAL);
         if (scissorOn && gl->enable) gl->enable(GL_SCISSOR_TEST_VAL);
-        gl->bindFramebuffer(GL_READ_FRAMEBUFFER_VAL, (uint32_t)prevReadFbo);
         gl->bindFramebuffer(GL_DRAW_FRAMEBUFFER_VAL, (uint32_t)prevDrawFbo);
-        if (gl->readBuffer) gl->readBuffer((uint32_t)prevReadBuf);
+        if (!wineBlit) {
+            gl->bindFramebuffer(GL_READ_FRAMEBUFFER_VAL, (uint32_t)prevReadFbo);
+            if (gl->readBuffer) gl->readBuffer((uint32_t)prevReadBuf);
+        }
         if (gl->getError) { while (gl->getError() != 0) {} }
         captured = YES;
     }
@@ -1189,6 +1218,15 @@ static void HandleGLFlush(id self, SEL _cmd, void (*origFn)(id, SEL)) {
                destTex:real.texture
               settings:s
          isLinearInput:NO];
+    if (!b.hasFrame) {
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+            if (finished.status != MTLCommandBufferStatusCompleted || b.hasFrame) return;
+            b.hasFrame = YES;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                b.overlayWindow.alphaValue = 1.0;
+            });
+        }];
+    }
     [cb presentDrawable:real];
     [cb commit];
 

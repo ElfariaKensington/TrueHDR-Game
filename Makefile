@@ -1,13 +1,12 @@
 BUILD := build
-METALLIB := $(BUILD)/TrueHDR.metallib
-METALLIB_H := $(BUILD)/TrueHDRMetallib.h
+SHADER_H := $(BUILD)/TrueHDRSource.h
 DYLIB := $(BUILD)/libTrueHDR.dylib
 CLI := $(BUILD)/truehdr-run
 APP := $(BUILD)/TrueHDR-Game.app
 APP_BIN := $(APP)/Contents/MacOS/TrueHDRGame
 TEST_BIN := $(BUILD)/sdr_metal_test
 
-OBJCFLAGS := -std=c++17 -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -I$(BUILD) -Idylib
+OBJCFLAGS := -mmacosx-version-min=14.0 -std=c++17 -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -I$(BUILD) -Idylib
 FRAMEWORKS := -framework Foundation -framework AppKit -framework Metal -framework QuartzCore -framework Carbon -framework OpenGL -framework IOSurface
 
 .PHONY: all clean test
@@ -17,14 +16,11 @@ all: $(DYLIB) $(CLI) $(APP_BIN) $(TEST_BIN)
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(METALLIB): shaders/TrueHDR.metal | $(BUILD)
-	xcrun -sdk macosx metal -std=metal3.0 -c shaders/TrueHDR.metal -o $(BUILD)/TrueHDR.air
-	xcrun -sdk macosx metallib $(BUILD)/TrueHDR.air -o $(METALLIB)
+# Let the host's Metal compiler target the actual OS and GPU.
+$(SHADER_H): shaders/TrueHDR.metal | $(BUILD)
+	{ echo 'static const char kTrueHDRSource[] = R"MSL('; cat $<; echo ')MSL";'; } > $@
 
-$(METALLIB_H): $(METALLIB)
-	python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); open(sys.argv[2],"w").write("#pragma once\n#include <stddef.h>\nstatic const unsigned char kTrueHDRMetallibBytes[] = {" + ",".join(str(b) for b in d) + "};\nstatic const size_t kTrueHDRMetallibLength = " + str(len(d)) + ";\n")' $(METALLIB) $(METALLIB_H)
-
-$(DYLIB): dylib/TrueHDRHook.mm dylib/TrueHDRRenderer.mm dylib/TrueHDRIni.mm dylib/TrueHDRHUD.mm dylib/TrueHDRRenderer.h dylib/TrueHDRIni.h dylib/TrueHDRHUD.h dylib/TrueHDRConfig.h $(METALLIB_H) | $(BUILD)
+$(DYLIB): dylib/TrueHDRHook.mm dylib/TrueHDRRenderer.mm dylib/TrueHDRIni.mm dylib/TrueHDRHUD.mm dylib/TrueHDRRenderer.h dylib/TrueHDRIni.h dylib/TrueHDRHUD.h dylib/TrueHDRConfig.h $(SHADER_H) | $(BUILD)
 	clang++ -arch arm64 -arch x86_64 -shared $(OBJCFLAGS) $(FRAMEWORKS) dylib/TrueHDRHook.mm dylib/TrueHDRRenderer.mm dylib/TrueHDRIni.mm dylib/TrueHDRHUD.mm -o $(DYLIB)
 	codesign --force --sign - $(DYLIB)
 
@@ -45,3 +41,11 @@ $(TEST_BIN): tests/sdr_metal_test.swift | $(BUILD)
 
 clean:
 	rm -rf $(BUILD)
+
+# Exercise the renderer without launching a game or requiring a window.
+$(BUILD)/hdr_text_test: tests/hdr_text_test.mm dylib/TrueHDRRenderer.mm dylib/TrueHDRIni.mm dylib/TrueHDRHUD.mm dylib/TrueHDRRenderer.h dylib/TrueHDRIni.h dylib/TrueHDRHUD.h dylib/TrueHDRConfig.h $(SHADER_H) | $(BUILD)
+	clang++ -arch arm64 -arch x86_64 $(OBJCFLAGS) $(FRAMEWORKS) $(filter %.mm,$^) -o $@
+
+test: $(BUILD)/hdr_text_test
+	python3 -c 'from pathlib import Path; Path("$(BUILD)/white.rgba").write_bytes(bytes([255]) * 128 * 96 * 4)'
+	$< $(BUILD)/white.rgba 128 96 5 5 120 90 14

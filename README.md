@@ -7,7 +7,7 @@ Real-time hardware EDR/HDR inverse tone-mapping for **Wine / CrossOver / GPTK (D
 make
 ```
 Produces in `build/`:
-- `libTrueHDR.dylib` — Universal (`arm64` + `x86_64`) Metal hook library with embedded `TrueHDR.metallib`.
+- `libTrueHDR.dylib` — Universal (`arm64` + `x86_64`) Metal hook library with embedded Metal source compiled and cached per device on the host.
 - `truehdr-run` — CLI launcher that injects `libTrueHDR.dylib` into `.app` bundles, macOS executables, or `wine`/`wine64`.
 - `TrueHDR-Game.app` — Menu-bar & control window app with live sliders, presets, game launcher, and status monitor.
 - `sdr_metal_test` — Standalone `BGRA8Unorm` SDR Metal test app for verifying EDR output.
